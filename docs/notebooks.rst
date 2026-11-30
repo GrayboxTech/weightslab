@@ -4,12 +4,16 @@ Notebook integrations
 Google Colab (cloud)
 ~~~~~~~~~~~~~~~~~~~~
 
-Typical behavior:
+Training runs in Colab; Weights Studio runs on your own machine and reaches
+the Colab backend over **Tailscale**, a free private VPN (no time limit,
+nothing exposed on the internet):
 
-1. Start the backend in Colab.
-2. Open a raw TCP bore tunnel from Colab.
-3. Start Studio locally and bridge to Colab with ``weightslab tunnel``.
-4. Open Studio locally and control the remote run in real time.
+1. One-time: install Tailscale on your machine, create a reusable, ephemeral
+   auth key, and store it as the Colab secret ``TS_AUTHKEY``.
+2. In Colab, start the backend and run the notebook's **Connect your machine
+   over Tailscale** cell. It prints the Colab machine's Tailscale address.
+3. On your machine: ``weightslab start --backend-host <that address>``, then
+   open http://localhost:8080 and control the remote run in real time.
 
 Colab-side startup (inside notebook):
 
@@ -17,30 +21,26 @@ Colab-side startup (inside notebook):
 
    import weightslab as wl
 
-   # Starts gRPC backend and auto-deploys a bore tunnel endpoint.
-   # The notebook output prints: weightslab tunnel bore.pub:<port>
-   wl.serve(serving_grpc=True, serving_bore=True)
+   # Starts the gRPC backend on 0.0.0.0:50051 (reachable over Tailscale).
+   wl.serve(serving_grpc=True)
 
    # Keep backend available while you interact from local Studio
    wl.keep_serving()
-
-Alternative Colab flow (manual tunnel command):
-
-.. code-block:: bash
-
-   bore local 50051 --to bore.pub
 
 Local machine flow:
 
 .. code-block:: bash
 
-   # Terminal 1: Studio UI
-   weightslab start
+   weightslab start --backend-host 100.101.102.103   # the address printed in Colab
 
-   # Terminal 2: bridge to Colab endpoint printed by the notebook
-   weightslab tunnel bore.pub:12345
+Full guide, including the Colab cell and troubleshooting:
+:ref:`studio-vpn`.
 
-See :doc:`weights_studio_ui/index` and :doc:`user_commands` for tunnel details.
+A public raw-TCP tunnel still works as an alternative
+(``wl.serve(serving_grpc=True, serving_bore=True)`` then
+``weightslab tunnel bore.pub:<port>`` locally), but the free ``bore.pub``
+relay has regular outages and anyone who finds the address can reach the
+backend. See :ref:`studio-tunnel` and :doc:`user_commands`.
 
 Local Jupyter Notebook
 ~~~~~~~~~~~~~~~~~~~~~~

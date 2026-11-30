@@ -12,6 +12,7 @@ Setup and access
    :maxdepth: 0
 
    ports
+   remote_vpn
    security
    configuration
    deployment

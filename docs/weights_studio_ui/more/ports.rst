@@ -222,7 +222,8 @@ Troubleshooting a bridged session
        tab points at addresses that no longer exist. Pin ``--port`` and
        ``WEIGHTSLAB_OPENCODE_PORT``, then reload the page.
    * - Only the **backend** is remote, and you run the UI locally
-     - You don't need this section, use :ref:`studio-tunnel` instead.
+     - You don't need this section, use :ref:`studio-vpn` (recommended) or
+       :ref:`studio-tunnel` instead.
 
 .. _studio-tunnel:
 
@@ -234,6 +235,12 @@ Tunnel (remote backend)
    This forwards a remote **gRPC backend** to a local ``weightslab start``.
    If instead the whole studio runs remotely and only your *browser* is local,
    see :ref:`studio-bridging`.
+
+.. tip::
+
+   For Colab and other remote backends, a VPN is the recommended route:
+   private, free, no time limit, and no public relay that can go down (the free
+   ``bore.pub`` relay has regular outages). See :ref:`studio-vpn`.
 
 If your backend is running remotely (e.g. a Colab notebook behind ``ngrok`` or
 ``bore``), forward it to a local port with::
