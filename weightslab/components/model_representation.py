@@ -2226,7 +2226,24 @@ def _rows(tensor: th.Tensor, axis: int, indices: Optional[Sequence[int]]):
 def edit_layer(model, node_id: str, op: str, neuron_indices: Sequence[int] = (),
                count: int = 1, ratio: float = 0.1,
                manager: ModelRepresentationManager = MANAGER) -> dict:
-    """Apply *op* to the module behind *node_id*. Raises ValueError on bad input."""
+    """Apply *op* to the module behind *node_id*. Raises ValueError on bad input.
+
+    Every edit starts a new run when training resumes (prune / add change the
+    architecture; freeze, unfreeze, perturb and reset bump the model
+    revision), and the new run's note lists what was edited."""
+    op_name = (op or "").strip().lower()
+    checkpoints = _checkpoint_manager()
+    structural = op_name in ("prune", "add")
+    if not structural and op_name in EDIT_OPS:
+        _note_weight_edit(checkpoints, model)
+    result = _edit_layer(model, node_id, op, neuron_indices, count, ratio, manager)
+    _record_model_edit(checkpoints, result.get("message", ""), structural)
+    return result
+
+
+def _edit_layer(model, node_id: str, op: str, neuron_indices: Sequence[int] = (),
+                count: int = 1, ratio: float = 0.1,
+                manager: ModelRepresentationManager = MANAGER) -> dict:
     op = (op or "").strip().lower()
     if op not in EDIT_OPS:
         raise ValueError(f"unknown op {op!r}; expected one of {', '.join(EDIT_OPS)}")
@@ -2401,6 +2418,26 @@ def _coupled_note(result, module_id: str, asked: int) -> str:
         shown = ", ".join(layers[:4]) + (f" +{len(layers) - 4}" if len(layers) > 4 else "")
         parts.append(f"{len(layers)} coupled layer{'s' if len(layers) != 1 else ''}: {shown}")
     return f" ({'; '.join(parts)})" if parts else ""
+
+
+def _note_weight_edit(checkpoints, model) -> None:
+    """Tell the checkpoint manager a freeze / perturb / reset is about to happen."""
+    note = getattr(checkpoints, "note_weight_edit", None) if checkpoints is not None else None
+    if callable(note):
+        try:
+            note(model)
+        except Exception as exc:
+            logger.warning(f"[modeling] could not record the edit: {exc}")
+
+
+def _record_model_edit(checkpoints, description: str, structural: bool) -> None:
+    """After an edit: the checkpoint manager notes it on the next run."""
+    record = getattr(checkpoints, "record_model_edit", None) if checkpoints is not None else None
+    if callable(record):
+        try:
+            record(description, structural=structural)
+        except Exception as exc:
+            logger.warning(f"[modeling] could not record the edit: {exc}")
 
 
 def _note_structural_edit(checkpoints, model) -> None:

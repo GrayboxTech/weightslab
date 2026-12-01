@@ -46,6 +46,10 @@ class ExperimentHashGenerator:
         self._last_hp_hash: Optional[str] = None
         self._last_model_hash: Optional[str] = None
         self._last_data_hash: Optional[str] = None
+        # Bumped by edits that change no architecture (freeze, perturb,
+        # reset ...): part of the model hash, so the run after them is a new
+        # one. Empty (the default) leaves every hash as it always was.
+        self.model_revision: str = ""
 
     def generate_hash(
         self,
@@ -190,6 +194,8 @@ class ExperimentHashGenerator:
             # arch_info.append(f"previously_loaded:{_last_time_loaded}") # Add a unique timestamp to ensure different hash for each load, even if architecture is the same - Update 20260819 not sure of the goal here anymore
             arch_info.append(f"class:{model.__class__.__name__ if not hasattr(model, 'model') else model.model.__class__.__name__}")
             arch_info.append(f"init_step:{int(model_init_step)}")
+            if self.model_revision:
+                arch_info.append(f"revision:{self.model_revision}")
 
             # Layer structure
             modules = model.model.named_modules() if hasattr(model, 'model') else model.named_modules()

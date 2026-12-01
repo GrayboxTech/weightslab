@@ -118,3 +118,44 @@ class TestRestoreAcrossArchitecture(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEditNotes(unittest.TestCase):
+    """Edits start a new run noted with them -- on its manifest entry and on
+    the last point of every curve of the run they leave."""
+
+    def tearDown(self):
+        ledgers.clear_all()
+
+    def test_weight_edit_bumps_the_model_hash_and_notes_both_runs(self):
+        manager = CheckpointManager(root_log_dir=tempfile.mkdtemp(), load_model=False,
+                                    load_config=False, load_data=False)
+        model = nn.Linear(4, 3)
+        before = manager.hash_generator._hash_model(model)
+        manager.record_model_edit("froze 2 neuron(s) of fc", structural=False)
+        manager.record_model_edit("reset fc2")
+        self.assertNotEqual(manager.hash_generator._hash_model(model), before)
+
+        calls = []
+
+        class _Logger:
+            def add_run_end_note(self, exp_hash, note, skip_prefixes=()):
+                calls.append((exp_hash, note))
+                return 1
+
+        with mock.patch.object(manager, "_history_logger", return_value=_Logger()):
+            manager._write_edit_notes("a" * 24, "b" * 24)
+        self.assertEqual(calls[0][0], "a" * 24)
+        self.assertIn("froze 2 neuron(s) of fc; reset fc2", calls[0][1])
+        self.assertEqual(manager._take_new_run_note("b" * 24).split(": ", 1)[1],
+                         "froze 2 neuron(s) of fc; reset fc2")
+        self.assertEqual(manager._pending_edit_notes, [])
+
+    def test_no_edit_no_note_and_hashes_unchanged(self):
+        manager = CheckpointManager(root_log_dir=tempfile.mkdtemp(), load_model=False,
+                                    load_config=False, load_data=False)
+        self.assertEqual(manager.hash_generator.model_revision, "")
+        with mock.patch.object(manager, "_history_logger") as logger_of:
+            manager._write_edit_notes("a" * 24, "b" * 24)
+        logger_of.assert_not_called()
+        self.assertEqual(manager._take_new_run_note("b" * 24), "")

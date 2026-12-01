@@ -252,6 +252,12 @@ class CheckpointManager:
         # no longer that run's, so _save_run_end must not save it under that
         # run (it wrote edited weights that fit no architecture of the run).
         self._edited_away_run = None
+        # What was edited since the run changed last ("froze 3 neuron(s) of
+        # fc1", ...): the next run's note, and a note on the left run's last
+        # point of every curve, so the graph says why a new run starts there.
+        self._pending_edit_notes: List[str] = []
+        self._edit_revision = 0
+        self._new_run_note: Optional[tuple] = None   # (run hash, note) for its manifest entry
 
         # Load existing state if available
         self._load_manager_state()
@@ -659,10 +665,14 @@ class CheckpointManager:
                     'latest_weight_checkpoint': None,
                     'latest_weight_step': None,
                     'experiment_name': experiment_name,
-                    'notes': '',
+                    'notes': self._take_new_run_note(exp_hash),
                 }
             else:
                 manifest['experiments'][exp_hash]['last_used'] = datetime.now().isoformat()
+                note = self._take_new_run_note(exp_hash)
+                if note:
+                    old = manifest['experiments'][exp_hash].get('notes') or ''
+                    manifest['experiments'][exp_hash]['notes'] = f"{old}\n{note}" if old else note
 
             manifest['latest_hash'] = exp_hash
             manifest['last_updated'] = datetime.now().isoformat()
@@ -1703,6 +1713,7 @@ class CheckpointManager:
             if old_hash and old_hash != new_hash:
                 self._save_run_end(old_hash)
                 self._edited_away_run = None
+                self._write_edit_notes(old_hash, new_hash)
             self.current_exp_hash = new_hash
             self.previous_exp_hash = old_hash
             # A setting changed while continuing a restored run: the new run
@@ -2197,6 +2208,77 @@ class CheckpointManager:
     def request_architecture_dump(self) -> None:
         """Dump the architecture at the next model change (see _save_changes)."""
         self._architecture_dump_requested = True
+
+    def note_weight_edit(self, model) -> None:
+        """Call BEFORE an edit that keeps the architecture but changes the
+        model (freeze / unfreeze, perturb, reset): the run being left is saved
+        where it stops, as for a structural edit, and record_model_edit makes
+        the run after the edit a new one."""
+        self.note_structural_edit(model)
+
+    def record_model_edit(self, description: str, structural: bool = False) -> None:
+        """Call AFTER a model edit succeeded, with what it did.
+
+        It is listed in the note of the run the edits start (and on the last
+        point of the run they leave). An edit that keeps the architecture also
+        bumps the model revision: the model hash changes, so resuming starts a
+        new run, as add / prune already do through the architecture.
+        """
+        description = str(description or "").strip()
+        if description:
+            self._pending_edit_notes.append(description)
+        if not structural:
+            self._edit_revision += 1
+            self.hash_generator.model_revision = f"edit{self._edit_revision}"
+        self._architecture_dump_requested = True
+
+    def _edit_note(self) -> str:
+        if not self._pending_edit_notes:
+            return ""
+        step = None
+        try:
+            model = get_model()
+            step = int(model.get_age()) if model is not None and hasattr(model, 'get_age') else None
+        except Exception:
+            pass
+        where = f" at step {step}" if step is not None else ""
+        return f"Model edits{where}: " + "; ".join(self._pending_edit_notes)
+
+    def _write_edit_notes(self, old_hash: str, new_hash: str) -> None:
+        """The run *new_hash* starts after model edits: note them on it, and
+        on the last training point of every curve of *old_hash*."""
+        note = self._edit_note()
+        self._pending_edit_notes = []
+        if not note:
+            return
+        self._new_run_note = (new_hash, note)
+        signal_logger = self._history_logger()
+        if signal_logger is not None and hasattr(signal_logger, 'add_run_end_note'):
+            try:
+                signal_logger.add_run_end_note(
+                    old_hash, f"{note} (new run {new_hash[:8]}-{new_hash[8:-8]}-{new_hash[-8:]})",
+                    skip_prefixes=self.SYSTEM_SIGNAL_PREFIXES)
+            except Exception as e:
+                logger.debug(f"Could not note the edits on {old_hash}: {e}")
+        # The run may already be in the manifest (a run edited back to an
+        # earlier state): note it now rather than at its creation.
+        try:
+            manifest = self._load_manifest()
+            if new_hash in (manifest.get('experiments') or {}):
+                info = manifest['experiments'][new_hash]
+                old = info.get('notes') or ''
+                info['notes'] = f"{old}\n{note}" if old else note
+                self._new_run_note = None
+                self._write_manifest(manifest)
+        except Exception as e:
+            logger.debug(f"Could not note the edits on {new_hash}: {e}")
+
+    def _take_new_run_note(self, exp_hash: str) -> str:
+        pending = self._new_run_note
+        if pending and pending[0] == exp_hash:
+            self._new_run_note = None
+            return pending[1]
+        return ''
 
     def note_structural_edit(self, model) -> None:
         """Call BEFORE a structural edit (add / prune neurons).
@@ -3620,6 +3702,8 @@ class CheckpointManager:
             self.previous_exp_hash = old_hash
             # The live model is the restored run's now, not an edited one.
             self._edited_away_run = None
+            # Edits made before this restore were to a model now replaced.
+            self._pending_edit_notes = []
 
             # Keep hash generator in sync with loaded experiment (in multi-root
             # mode its manifest may live in a sibling root)

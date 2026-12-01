@@ -1042,15 +1042,25 @@ class ModelInterface(NetworkWithOps):
         """
             Applies an architecture operation to the model within a managed context.
         """
-        if getattr(op_type, "name", str(op_type)) in ("ADD", "PRUNE"):
-            # A structural edit (ManipulateWeights, the agent): the checkpoint
-            # manager saves the run's weights before it and both architectures
-            # on resume, as for the Modeling tab's edits.
-            from weightslab.components.model_representation import (
-                _checkpoint_manager, _note_structural_edit)
-            _note_structural_edit(_checkpoint_manager(), self)
+        # Every op starts a new run on resume and is noted on it, as the
+        # Modeling tab's edits (ManipulateWeights, the agent): the checkpoint
+        # manager saves the run's weights before it (and, for ADD / PRUNE,
+        # both architectures on resume).
+        from weightslab.components.model_representation import (
+            _checkpoint_manager, _note_structural_edit, _note_weight_edit, _record_model_edit)
+        name = getattr(op_type, "name", str(op_type))
+        structural = name in ("ADD", "PRUNE")
+        checkpoints = _checkpoint_manager()
+        (_note_structural_edit if structural else _note_weight_edit)(checkpoints, self)
         with self as m:
             m.operate(layer_id=layer_id, op_type=op_type, neuron_indices=neuron_indices)
+        verb = {"ADD": "added", "PRUNE": "pruned", "FREEZE": "froze", "RESET": "reset"}.get(name, name.lower())
+        if neuron_indices:
+            n = len(neuron_indices) if hasattr(neuron_indices, "__len__") else 1
+            what = f"{n} neuron(s) of layer {layer_id}"
+        else:
+            what = f"layer {layer_id}"
+        _record_model_edit(checkpoints, f"{verb} {what}", structural)
 
     def __repr__(self):
         """

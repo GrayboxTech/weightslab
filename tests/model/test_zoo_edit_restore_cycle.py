@@ -2,7 +2,9 @@
 
 The Studio cycle the user goes through, end to end with a real
 CheckpointManager: train run A, edit the architecture (prune / add neurons on
-a random layer that can change, through the Modeling tab's ``edit_layer``),
+a random layer that can change, or freeze / perturb / reset one, through the
+Modeling tab's ``edit_layer``: every edit must start a new run, noted with
+what was edited),
 resume and train run B, restore A, change a hyperparameter and train run C,
 then restore B. Every restore must give back that run's architecture AND its
 weights where it stopped -- never weights of another architecture -- and the
@@ -133,8 +135,21 @@ class TestZooEditRestoreCycle(unittest.TestCase):
                     ledgers.clear_all()
                     shutil.rmtree(root, ignore_errors=True)
 
+    def test_every_edit_op_starts_a_noted_run(self):
+        """Each op of the Modeling tab, on NanoGPT and a CNN: a new run, noted."""
+        models = dict(discover())
+        for name in ("NanoGPT", "FashionCNN"):
+            for op in ("freeze", "perturb", "reset", "prune", "add"):
+                with self.subTest(model=name, op=op):
+                    root = tempfile.mkdtemp(prefix=f"wl_op_{name}_{op}_")
+                    try:
+                        self._cycle(name, models[name], root, force_op=op)
+                    finally:
+                        ledgers.clear_all()
+                        shutil.rmtree(root, ignore_errors=True)
+
     # -- one model ----------------------------------------------------------
-    def _cycle(self, name, cls, root):
+    def _cycle(self, name, cls, root, force_op=None):
         th.manual_seed(0)
         rng = random.Random(f"{EDIT_SEED}-{name}")
         net = cls()
@@ -155,13 +170,17 @@ class TestZooEditRestoreCycle(unittest.TestCase):
         self._train(x)
         a_state = _state(ledgers.get_model())
 
-        # A random structural edit (the run is paused, as in the Studio)
-        self._random_edit(name, rng, x)
+        # A random edit, any of the Modeling tab's (the run is paused, as in the Studio)
+        op, message = self._random_edit(name, rng, x, force_op)
         edited_shapes = {k: tuple(v.shape) for k, v in _state(ledgers.get_model()).items()}
 
         # Run B: the edited architecture
         hash_b = self._resume(manager)
-        self.assertNotEqual(hash_b[8:-8], hash_a[8:-8], f"{name}: the edit did not change the model hash")
+        # Every edit starts a new run -- freeze / perturb / reset as add / prune --
+        # whose note says what was edited.
+        self.assertNotEqual(hash_b[8:-8], hash_a[8:-8], f"{name}: {op} did not start a new run")
+        notes = manager._load_manifest()["experiments"][hash_b].get("notes") or ""
+        self.assertIn(message, notes, f"{name}: run B's note does not list the {op}")
         self._train(x)
         b_state = _state(ledgers.get_model())
         self.assertEqual({k: tuple(v.shape) for k, v in b_state.items()}, edited_shapes)
@@ -212,22 +231,29 @@ class TestZooEditRestoreCycle(unittest.TestCase):
         self.assertTrue(any(not th.equal(a, b) for a, b in zip(before, after)),
                         "a training step after the restore changed no parameter (optimizer not rebound?)")
 
-    def _random_edit(self, name, rng, x):
+    def _random_edit(self, name, rng, x, force_op=None):
         model = ledgers.get_model()
         rep = mr.ModelRepresentationManager()
         loaders = {}
         nodes = mr_arch_nodes(rep, model, loaders)
-        editable = [n for n in nodes if "prune" in n.get("supported_ops", ())]
+        editable = [n for n in nodes if "perturb" in n.get("supported_ops", ())]
         self.assertTrue(editable, f"{name}: no layer can be edited")
         rng.shuffle(editable)
         for node in editable:
-            op = rng.choice(("add", "prune"))
+            ops = [o for o in ((force_op,) if force_op else ("add", "prune", "freeze", "perturb", "reset"))
+                   if o in node.get("supported_ops", ())]
+            if not ops:
+                continue
+            op = rng.choice(ops)
             n_out = int(node.get("output_neurons") or 2)
             count = rng.randint(1, 3)
             indices = sorted(rng.sample(range(max(1, n_out)), min(count, max(1, n_out - 1))))
             try:
-                mr.edit_layer(model, node["id"], op, neuron_indices=indices, count=count, manager=rep)
-                return
+                if op == "reset" and rng.random() < 0.5:
+                    indices = []          # the whole layer
+                result = mr.edit_layer(model, node["id"], op, neuron_indices=indices, count=count,
+                                       manager=rep, ratio=0.5)
+                return op, result["message"]
             except ValueError:
                 continue   # this layer refuses this edit: try another one
         self.fail(f"{name}: no random edit applied")
