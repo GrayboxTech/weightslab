@@ -1042,6 +1042,13 @@ class ModelInterface(NetworkWithOps):
         """
             Applies an architecture operation to the model within a managed context.
         """
+        if getattr(op_type, "name", str(op_type)) in ("ADD", "PRUNE"):
+            # A structural edit (ManipulateWeights, the agent): the checkpoint
+            # manager saves the run's weights before it and both architectures
+            # on resume, as for the Modeling tab's edits.
+            from weightslab.components.model_representation import (
+                _checkpoint_manager, _note_structural_edit)
+            _note_structural_edit(_checkpoint_manager(), self)
         with self as m:
             m.operate(layer_id=layer_id, op_type=op_type, neuron_indices=neuron_indices)
 

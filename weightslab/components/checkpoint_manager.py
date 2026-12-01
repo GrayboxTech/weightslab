@@ -247,6 +247,11 @@ class CheckpointManager:
         # with the edited one, when the changes are persisted -- on resume.
         self._architecture_dump_requested = False
         self._pending_previous_architecture = None
+        # The run a structural edit was made in. Its final weights are saved
+        # BEFORE the edit (note_structural_edit); after it the live model is
+        # no longer that run's, so _save_run_end must not save it under that
+        # run (it wrote edited weights that fit no architecture of the run).
+        self._edited_away_run = None
 
         # Load existing state if available
         self._load_manager_state()
@@ -1206,6 +1211,8 @@ class CheckpointManager:
         """
         if self.read_only or not run_hash:
             return
+        if run_hash == self._edited_away_run:
+            return   # saved before the edit; the live model is the edited one
         info = (self._load_manifest().get('experiments') or {}).get(run_hash)
         if not info or info.get('merged_into'):
             return
@@ -1229,6 +1236,47 @@ class CheckpointManager:
             logger.warning(f"Could not save run {run_hash[:16]} at its last step: {e}")
         finally:
             self.current_exp_hash = previous
+
+    def _apply_fitting_older_weights(self, exp_hash: str, cause: Exception) -> Optional[int]:
+        """Load run *exp_hash*'s newest weight checkpoint that fits the live
+        model, when the requested one does not (*cause*). Returns its step, or
+        None (logged) when none fits."""
+        model = get_model()
+        skip = getattr(self, '_last_loaded_checkpoint_file', None)
+        model_dir = self.models_dir / exp_hash[8:-8]
+        files = sorted(model_dir.glob(f"{exp_hash}_step_*.pt"), reverse=True) if model_dir.exists() else []
+        for path in files:
+            if skip is not None and Path(path) == Path(skip):
+                continue
+            try:
+                weights = th.load(path, weights_only=False, map_location=self._resolve_device(model))
+                model.load_state_dict(weights['model_state_dict'])
+            except Exception:
+                continue
+            step = int(weights.get('step', 0))
+            try:
+                setattr(model, 'current_step', step)
+            except Exception:
+                pass
+            self._model_init_step = step
+            if 'optimizer_state_dict' in weights:
+                try:
+                    optimizer = get_optimizer()
+                    if hasattr(optimizer, 'get') and callable(optimizer.get):
+                        optimizer = optimizer.get()
+                    if optimizer is not None:
+                        optimizer.load_state_dict(weights['optimizer_state_dict'])
+                except Exception as e:
+                    logger.warning(f"Could not load optimizer state: {e}")
+            self._last_loaded_checkpoint_file = path
+            logger.warning(
+                f"[WARNING] {Path(skip).name if skip else 'The latest checkpoint'} of {exp_hash[:16]} does not fit "
+                f"its architecture ({str(cause).splitlines()[0][:200]}); restored step {step} instead ({path.name})")
+            return step
+        logger.error(
+            f"[ERROR] Cannot restore the weights of {exp_hash[:16]}: none of its checkpoints fits its "
+            f"architecture ({str(cause).splitlines()[0][:200]}). The architecture was restored, its weights were not.")
+        return None
 
     def _restored_at_run_end(self, exp_hash: str, step: int) -> bool:
         """Whether *step* is at or past the last step run *exp_hash* trained.
@@ -1654,6 +1702,7 @@ class CheckpointManager:
             # Leaving that run: keep its final weights (see _save_run_end).
             if old_hash and old_hash != new_hash:
                 self._save_run_end(old_hash)
+                self._edited_away_run = None
             self.current_exp_hash = new_hash
             self.previous_exp_hash = old_hash
             # A setting changed while continuing a restored run: the new run
@@ -2152,16 +2201,27 @@ class CheckpointManager:
     def note_structural_edit(self, model) -> None:
         """Call BEFORE a structural edit (add / prune neurons).
 
-        Writes nothing: both architectures -- the one being edited away and
-        the edited one -- are saved when the changes are persisted, i.e. when
-        training resumes (see _save_changes). Edits tried without training
-        on never reach the disk. Until then the pre-edit architecture is kept
+        Saves the current run's weights where it stops (the first edit only),
+        while the model still is that run's. Both architectures -- the one
+        being edited away and the edited one -- are saved when the changes are
+        persisted, i.e. when training resumes (see _save_changes): edits tried
+        without training on never reach the disk. Until then the pre-edit architecture is kept
         in memory, so its checkpoints can still be restored (load_checkpoint
         falls back to it). Only the first edit since the last save matters:
         later ones edit a model no checkpoint has.
         """
         self._architecture_dump_requested = True
-        if self._pending_previous_architecture is not None or self.current_exp_hash is None:
+        if self.current_exp_hash is None:
+            return
+        if self._edited_away_run is None:
+            # The run's weights where it stops, while the model still is that
+            # run's: after the edit they no longer exist anywhere. Pausing
+            # saves nothing, so without this the run would end at its last
+            # periodic dump -- or, worse, at the edited weights (see
+            # _save_run_end), which fit none of its architectures.
+            self._save_run_end(self.current_exp_hash)
+            self._edited_away_run = self.current_exp_hash
+        if self._pending_previous_architecture is not None:
             return
         model_hash = self.current_exp_hash[8:-8]
         if self._architecture_file(model_hash).exists():
@@ -3350,64 +3410,74 @@ class CheckpointManager:
                 guard_training_context.model = model # Train
                 guard_testing_context.model = model # Eval
 
-            except Exception:
-                if 'model' not in checkpoint_data['loaded_components']:
-                    logger.info("Attempting to force reload full checkpoint to recover...")
-
-                    # Load checkpoint data
-                    model_data = self.load_checkpoint(
-                        exp_hash=exp_hash,
-                        load_model=True,
-                        load_weights=True,
-                        load_config=False,
-                        load_data=False,
-                        force=True
-                    )
-
-                    if not model_data['loaded_components']:
-                        logger.warning("No components were loaded")
+            except Exception as weights_error:
+                if 'model' in checkpoint_data['loaded_components']:
+                    # The restored architecture and the weights file disagree
+                    # (a file written by an older version after a structural
+                    # edit): use the run's newest checkpoint that fits it.
+                    fitted = self._apply_fitting_older_weights(exp_hash, weights_error)
+                    if fitted is not None:
+                        applied_step = fitted
+                    elif 'weights' not in self.error_loading_checkpoint:
                         self.error_loading_checkpoint.append('weights')
-                        return False
+                else:
+                    if 'model' not in checkpoint_data['loaded_components']:
+                        logger.info("Attempting to force reload full checkpoint to recover...")
 
-                    if model_data.get('model') is None:
-                        # Registering None here used to "succeed" and leave the
-                        # ledger without a model: the next forward of the
-                        # training loop died with "Proxy target not set".
-                        logger.error(
-                            f"[ERROR] Cannot restore {exp_hash[:16]}: its weights do not fit the current "
-                            "model (the architecture changed since, e.g. neurons were added or pruned) "
-                            "and no architecture was saved for it. The current model is kept unchanged.")
-                        if 'weights' not in self.error_loading_checkpoint:
+                        # Load checkpoint data
+                        model_data = self.load_checkpoint(
+                            exp_hash=exp_hash,
+                            load_model=True,
+                            load_weights=True,
+                            load_config=False,
+                            load_data=False,
+                            force=True
+                        )
+
+                        if not model_data['loaded_components']:
+                            logger.warning("No components were loaded")
                             self.error_loading_checkpoint.append('weights')
-                        return False
+                            return False
 
-                try:
-                    model = model_data['model']
-                    ledgers.register_model(model)
-                    self._reattach_projection(model)
-                    self._rebind_optimizer(model)
-                    weights = checkpoint_data['weights']
-                    if model and weights and 'model_state_dict' in weights:
-                        model.load_state_dict(weights['model_state_dict'])
-                        step = int(weights.get('step', 0))
-                        try:
-                            setattr(model, 'current_step', step)
-                        except Exception:
-                            pass
-                        # model.update_optimizer() # Update optimizer with new model parameters if needed
-                        logger.info(f"[OK] Applied weights to reloaded model (step {step})")
-                        self._model_init_step = step
-                        applied_step = step
-                        logger.info("Successfully recovered by reloading full checkpoint with architecture and weights")
+                        if model_data.get('model') is None:
+                            # Registering None here used to "succeed" and leave the
+                            # ledger without a model: the next forward of the
+                            # training loop died with "Proxy target not set".
+                            logger.error(
+                                f"[ERROR] Cannot restore {exp_hash[:16]}: its weights do not fit the current "
+                                "model (the architecture changed since, e.g. neurons were added or pruned) "
+                                "and no architecture was saved for it. The current model is kept unchanged.")
+                            if 'weights' not in self.error_loading_checkpoint:
+                                self.error_loading_checkpoint.append('weights')
+                            return False
 
-                    # Set Model Training Guard
-                    guard_training_context.model = model # Train
-                    guard_testing_context.model = model # Eval
+                    try:
+                        model = model_data['model']
+                        ledgers.register_model(model)
+                        self._reattach_projection(model)
+                        self._rebind_optimizer(model)
+                        weights = checkpoint_data['weights']
+                        if model and weights and 'model_state_dict' in weights:
+                            model.load_state_dict(weights['model_state_dict'])
+                            step = int(weights.get('step', 0))
+                            try:
+                                setattr(model, 'current_step', step)
+                            except Exception:
+                                pass
+                            # model.update_optimizer() # Update optimizer with new model parameters if needed
+                            logger.info(f"[OK] Applied weights to reloaded model (step {step})")
+                            self._model_init_step = step
+                            applied_step = step
+                            logger.info("Successfully recovered by reloading full checkpoint with architecture and weights")
 
-                    self.error_loading_checkpoint.remove('weights') if 'weights' in self.error_loading_checkpoint else None
-                except Exception as e:
-                    logger.error(f"[ERROR] Failed to apply weights: {e}")
-                    self.error_loading_checkpoint.append('weights') if 'weights' not in self.error_loading_checkpoint else None
+                        # Set Model Training Guard
+                        guard_training_context.model = model # Train
+                        guard_testing_context.model = model # Eval
+
+                        self.error_loading_checkpoint.remove('weights') if 'weights' in self.error_loading_checkpoint else None
+                    except Exception as e:
+                        logger.error(f"[ERROR] Failed to apply weights: {e}")
+                        self.error_loading_checkpoint.append('weights') if 'weights' not in self.error_loading_checkpoint else None
 
         # Apply config
         if 'config' in checkpoint_data['loaded_components']:
@@ -3548,6 +3618,8 @@ class CheckpointManager:
             old_hash = self.current_exp_hash
             self.current_exp_hash = exp_hash
             self.previous_exp_hash = old_hash
+            # The live model is the restored run's now, not an edited one.
+            self._edited_away_run = None
 
             # Keep hash generator in sync with loaded experiment (in multi-root
             # mode its manifest may live in a sibling root)
