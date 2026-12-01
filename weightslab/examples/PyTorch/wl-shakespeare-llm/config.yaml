@@ -1,0 +1,71 @@
+# The three LLM training steps on tiny Shakespeare (see README.md).
+# Shared settings first; each step's section under `steps:` overrides them.
+device: auto                  # cuda when available, else cpu
+root_log_dir: ./logs          # one sub-folder per step: logs/pretrain, logs/sft, logs/rl
+# export_dir: ./logs/export   # where each step hands its model to the next
+# data_root: ./data           # where tinyshakespeare.txt is downloaded (default: <root_log_dir>/data)
+skip_checkpoint_load: false   # false = resume a step from its newest checkpoint
+
+model:
+  class: NanoGPT              # or MicroGPT
+  block_size: 128             # characters of context (prompt + answer fit in it)
+  n_embd: 128
+  n_head: 4
+  n_layer: 4
+  dropout: 0.1                # NanoGPT only
+
+is_training: false            # press Train in the Studio to start each step
+autostart: false              # true: start training without pressing Train
+keep_serving: true            # false: exit at the end of the step (run the three in a row)
+tqdm_display: true
+export_every: 250             # export the model for the next step every N steps (and at the end)
+ledger_enable_flushing_threads: true
+ledger_enable_h5_persistence: true
+ledger_flush_max_rows: 15000
+ledger_flush_interval: 30.0
+serving_grpc: true
+
+steps:
+  # 1. Pre-training: next character of the play.
+  pretrain:
+    max_steps: 3000           # 0 = until you stop it
+    optimizer: {lr: 0.001}
+    data:
+      train_share: 0.9
+      train_loader: {batch_size: 64, shuffle: true, stride: 64}
+      test_loader: {batch_size: 128, stride: 128}
+    eval_full_to_train_steps_ratio: 500
+    experiment_dump_to_train_steps_ratio: 500
+    sample_every: 500
+
+  # 2. Supervised fine-tuning: prompt -> answer, the loss on the answer only.
+  #    "<who> a line"   -> who says it (one of the top_speakers)
+  #    "<say> SPEAKER"  -> a line in that speaker's voice
+  sft:
+    max_steps: 1500
+    optimizer: {lr: 0.0003}
+    top_speakers: 12          # the most frequent speakers of the play
+    max_line: 70              # longest line kept (characters)
+    data:
+      test_share: 0.1
+      train_loader: {batch_size: 32, shuffle: true}
+      test_loader: {batch_size: 128}
+    eval_full_to_train_steps_ratio: 250
+    experiment_dump_to_train_steps_ratio: 250
+    sample_every: 250
+
+  # 3. Reinforcement learning (GRPO-style): for each "<say> SPEAKER" prompt the
+  #    model writes `group_size` lines, a reward scores them (real words,
+  #    length, a proper ending), each line's advantage is its reward against
+  #    the group's, and a KL term keeps the policy near the SFT model.
+  rl:
+    max_steps: 400
+    optimizer: {lr: 0.00005}
+    group_size: 6             # lines sampled per prompt
+    max_new: 80               # characters generated per line at most
+    temperature: 1.0
+    kl_coef: 0.05             # weight of the KL to the SFT model
+    data:
+      train_loader: {batch_size: 8, shuffle: true}
+    experiment_dump_to_train_steps_ratio: 100
+    sample_every: 50

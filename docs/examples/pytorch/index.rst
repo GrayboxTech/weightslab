@@ -24,3 +24,4 @@ fully wired in.
    clustering
    generation
    shakespeare_char
+   shakespeare_llm
