@@ -322,9 +322,46 @@ def set_flag_mask(series) -> "np.ndarray":
                        dtype=bool, count=len(series))
 
 
+# A language model's target / prediction is a sequence of token ids (one per
+# position), never a mask: names as failure_tasks' _LM_HINTS.
+_LANGUAGE_MODEL_TASKS = ("language_model", "language_modeling", "language_modelling",
+                         "lm", "llm", "causal_lm", "next_token")
+
+
+def _is_language_model_task(task_type) -> bool:
+    return str(task_type or "").strip().lower() in _LANGUAGE_MODEL_TASKS
+
+
 def _is_non_mask_task(task_type) -> bool:
     """True when labels/predictions for this task must not be read as masks."""
-    return task_type in _NON_MASK_TASKS or is_generation_task(task_type)
+    return (task_type in _NON_MASK_TASKS or is_generation_task(task_type)
+            or _is_language_model_task(task_type))
+
+
+def _token_sequence_text(model, value):
+    """A 1-D sequence of token ids as text, through the model's
+    ``decode_tokens`` / ``itos`` (the Modeling tab's decoding); the ids
+    themselves when the model has neither. None when *value* is not such a
+    sequence (left to the generic label / prediction handling)."""
+    arr = to_numpy_safe(value)
+    if arr is None:
+        try:
+            arr = np.asarray(value)
+        except Exception:
+            return None
+    if arr.ndim != 1 or arr.size == 0 or not np.issubdtype(arr.dtype, np.number):
+        return None
+    if not np.all(np.equal(np.mod(arr, 1), 0)):
+        return None
+    ids = [int(i) for i in arr]
+    pieces = []
+    if model is not None:
+        try:
+            from weightslab.components.model_representation import resolve_inner, _token_text
+            pieces = _token_text(resolve_inner(model), ids)
+        except Exception:
+            pieces = []
+    return "".join(pieces) if pieces else " ".join(str(i) for i in ids)
 
 
 def _build_media_stats(row) -> list:
@@ -2072,6 +2109,9 @@ class DataService:
                     )
             elif not skip_label_for_request and label is not None:
                 # Classification / other scalar-like labels
+                if _is_language_model_task(task_type):
+                    # Token ids -> the text they stand for (string branch below).
+                    label = _token_sequence_text(model, label) or label
 
                 # Handle dictionary labels (e.g. detection targets)
                 if isinstance(label, dict):
@@ -2271,6 +2311,8 @@ class DataService:
                         logger.debug(f"Error processing prediction mask: {e}")
             else:
                 # Classification: get prediction from row or dataset
+                if pred is not None and _is_language_model_task(task_type):
+                    pred = _token_sequence_text(model, pred) or pred
                 if pred is None:
                     pass # No prediction to process
 

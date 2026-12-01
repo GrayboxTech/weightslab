@@ -146,3 +146,51 @@ class TestProcessSampleRowTextLabelPrediction(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _char_model():
+    """A char-level language model carrying its alphabet, as NanoGPT does."""
+    import torch.nn as nn
+    model = nn.Linear(1, 1)
+    model.itos = list("abc ")
+    return model
+
+
+class _Ctx:
+    def __init__(self, model):
+        self.components = {"model": model}
+
+
+class TestLanguageModelTokenSequences(unittest.TestCase):
+    """A language model's target / prediction is one token id per position:
+    sent as the text it decodes to, never RLE-encoded as a mask."""
+
+    def _process(self, row, model):
+        service = _StubDataService()
+        service._ctx = _Ctx(model)
+        request = pb2.DataSamplesRequest(resize_width=32, resize_height=32)
+        record = DataService._process_sample_row(service, (row, request, None))
+        self.assertIsNotNone(record)
+        return list(record.data_stats)
+
+    def _row(self, target, pred):
+        return {
+            SampleStatsEx.SAMPLE_ID.value: "3",
+            SampleStatsEx.ORIGIN.value: "train_loader",
+            SampleStatsEx.TASK_TYPE.value: "language_modeling",
+            SampleStatsEx.TARGET.value: target,
+            SampleStatsEx.PREDICTION.value: pred,
+        }
+
+    def test_ids_decode_through_the_model_alphabet(self):
+        import numpy as np
+        stats = self._process(self._row(np.array([0, 1, 3, 2]), np.array([0, 0, 3, 2])), _char_model())
+        target, pred = _find_stat(stats, "target"), _find_stat(stats, "pred")
+        self.assertEqual((target.type, target.value_string), ("string", "ab c"))
+        self.assertEqual((pred.type, pred.value_string), ("string", "aa c"))
+        self.assertFalse(any(s.type == "rle_mask" for s in stats))
+
+    def test_ids_without_an_alphabet_stay_readable(self):
+        stats = self._process(self._row([5, 6, 7], [5, 5, 7]), None)
+        self.assertEqual(_find_stat(stats, "target").value_string, "5 6 7")
+        self.assertEqual(_find_stat(stats, "pred").value_string, "5 5 7")
