@@ -188,6 +188,32 @@ Conventions that matter for correctness:
   the input shows as tokens (text through the model's `itos` or
   `decode_tokens`). Single neurons can be frozen on ANY layer, without
   `compute_dependencies` (their weights are put back before every forward).
+  **Hugging Face transformers** (`pip install weightslab[transformers]`;
+  `tests/model/test_hf_transformers_modeling.py`, 24 families: GPT-2,
+  GPT-NeoX, GPT-J, OPT, Falcon, Phi, Gemma, Llama, Mistral, Qwen2/3, Mixtral,
+  Mamba, BERT, DeBERTa-v2, T5, Whisper, ViT, Swin, ConvNeXt, ResNet, VideoMAE,
+  wav2vec2, CLIP). Raw `PreTrainedModel`s, no wrapper: `config` +
+  `dummy_inputs` give the example input; a dict batch is passed as kwargs;
+  the KV cache / hidden_states / attentions outputs are not "model outputs"
+  (only logits etc. stay fixed). Prune / add work on attention (a whole head;
+  a whole KV group under GQA -- `num_key_value_heads`, `split_size`,
+  `hidden_dim` ... follow the edit), MLP, embeddings, norms. Non-`nn.Linear`
+  layouts live in `weightslab/utils/layer_layouts.py`
+  (`register_layer_layout`): GPT-2 `Conv1D` (weight `(in, out)`), MoE experts
+  (3-D `gate_up_proj` / `down_proj`, experts axis fixed; `torch._grouped_mm`
+  needs 16-byte strides: edit 4 neurons at a time in float32). Reset uses the
+  model's own `_init_weights`. Tokens show as text through
+  `set_tokenizer(tok)` (`model_representation`) or `model.tokenizer`.
+  Known refusals (rolled back with the reason): Bloom heads (ALiBi), Phi3
+  fused qkv slices, Qwen3 q/k-norm `head_dim`, BART/VideoMAE fixed position
+  tables on the residual, wav2vec2 `GroupNorm(groups=channels)`, SegFormer.
+  **Other open-source families** (`tests/model/test_modeling_open_source_models.py`,
+  skipped when the library is missing): timm ViT / DeiT / Swin; torchvision
+  ViT; diffusers UNet2DModel / UNet2DConditionModel / DiT -- graph,
+  representation, details, compare, freeze / perturb / reset on every layer;
+  prune / add on MLP and embedding neurons, refused (rolled back) for conv
+  channels under a `GroupNorm` (UNets). A layer without `reset_parameters`
+  resets to ones (1-D scales) or N(0, 0.02).
   **Neuron prune / add on any model** (`weightslab/utils/neuron_graph.py`,
   built by `compute_dependencies=True`): one forward on the example input
   under a `TorchFunctionMode` says which index of which parameter / buffer goes

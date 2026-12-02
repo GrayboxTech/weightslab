@@ -399,9 +399,36 @@ def _token_preview(sample: th.Tensor) -> dict:
     }
 
 
+_TOKENIZER = None
+
+
+def set_tokenizer(tokenizer) -> None:
+    """The tokenizer that turns the model's token ids into text in the Studio
+    (a Hugging Face tokenizer, or anything with ``convert_ids_to_tokens`` or
+    ``decode``). A model can also carry it as ``model.tokenizer``."""
+    global _TOKENIZER
+    _TOKENIZER = tokenizer
+
+
+def _tokenizer_text(tokenizer, ids: Sequence[int]) -> List[str]:
+    ids = [int(i) for i in ids]
+    to_tokens = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if callable(to_tokens):
+        tokens = to_tokens(ids)
+        if isinstance(tokens, (list, tuple)) and len(tokens) == len(ids):
+            # Byte-level BPE marks a leading space "Ġ", SentencePiece "▁".
+            return [str(t).replace("Ġ", " ").replace("▁", " ").replace("Ċ", "\n") if t is not None else ""
+                    for t in tokens]
+    decode = getattr(tokenizer, "decode", None)
+    if callable(decode):
+        return [str(decode([i])) for i in ids]
+    return []
+
+
 def _token_text(inner: Optional[nn.Module], ids: Sequence[int]) -> List[str]:
-    """The text of each token id when the model can tell (a ``decode_tokens``
-    method, or an ``itos`` table as in nanoGPT's char-level ``meta.pkl``)."""
+    """The text of each token id when the model can tell: a ``decode_tokens``
+    method, an ``itos`` table as in nanoGPT's char-level ``meta.pkl``, or a
+    tokenizer (``set_tokenizer``, or ``model.tokenizer``)."""
     if inner is None or not ids:
         return []
     decode = getattr(inner, "decode_tokens", None)
@@ -410,6 +437,11 @@ def _token_text(inner: Optional[nn.Module], ids: Sequence[int]) -> List[str]:
             out = decode(list(ids))
             if isinstance(out, (list, tuple)) and len(out) == len(ids):
                 return [str(t) for t in out]
+        tokenizer = getattr(inner, "tokenizer", None) or _TOKENIZER
+        if tokenizer is not None and not isinstance(tokenizer, (str, Mapping)):
+            text = _tokenizer_text(tokenizer, ids)
+            if text:
+                return text
         itos = getattr(inner, "itos", None)
         if isinstance(itos, Mapping):
             return [str(itos.get(int(i), "")) for i in ids]
@@ -1005,9 +1037,8 @@ def _is_tracked(model, module: nn.Module) -> Tuple[bool, int]:
 
 
 def _weight_out_axis(module: nn.Module) -> int:
-    if isinstance(module, nn.modules.conv._ConvTransposeNd) or isinstance(module, nn.Embedding):
-        return 1
-    return 0
+    from weightslab.utils.layer_layouts import out_axis
+    return out_axis(module)
 
 
 def neuron_weight_stats(module: nn.Module) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -1734,6 +1765,9 @@ class ModelRepresentationManager:
         dummy = getattr(model, "dummy_input", None)
         if isinstance(dummy, th.Tensor):
             return dummy[:1]
+        if isinstance(dummy, Mapping) and dummy:
+            # keyword inputs (a Hugging Face model's input_ids, pixel_values ...)
+            return {k: (v[:1] if isinstance(v, th.Tensor) and v.ndim > 0 else v) for k, v in dummy.items()}
         shape = getattr(inner, "input_shape", None)
         if isinstance(shape, (tuple, list)) and shape and all(isinstance(s, int) for s in shape):
             vocab = getattr(inner, "vocab_size", None)
@@ -2340,12 +2374,24 @@ def _edit_layer(model, node_id: str, op: str, neuron_indices: Sequence[int] = ()
     for target in targets:
         t_tracked, t_id = _is_tracked(model, target)
         if t_tracked and _legacy(model):
-            if op == "reset":
-                model.reset_neurons(t_id, indices or None)
-            else:
-                model.perturb_neurons(t_id, indices or None, ratio=float(ratio))
-            done += 1
-            continue
+            try:
+                if op == "reset":
+                    model.reset_neurons(t_id, indices or None)
+                else:
+                    model.perturb_neurons(t_id, indices or None, ratio=float(ratio))
+                done += 1
+                continue
+            except (RecursionError, RuntimeError, ValueError) as exc:
+                # The torch.fx dependency walk cannot do this layer (a cycle
+                # of shared dependencies in timm's ViT blocks, a norm without
+                # output neurons, a dependent norm of another shape in Swin):
+                # edit the layer's own tensors below, as for an untracked
+                # layer -- a reset / perturb of a layer's weights needs
+                # nothing from its neighbours.
+                if isinstance(exc, ValueError) and "output neurons" not in str(exc):
+                    raise
+                logger.debug(f"[modeling] {op} {module_id}: dependency walk failed ({exc}); "
+                             f"editing the layer's own weights")
         weight = getattr(target, "weight", None)
         if not isinstance(weight, th.Tensor):
             continue
@@ -2358,13 +2404,11 @@ def _edit_layer(model, node_id: str, op: str, neuron_indices: Sequence[int] = ()
                              f"({weight.shape[axis]} neurons)")
         with th.no_grad():
             if op == "reset":
-                if not callable(getattr(target, "reset_parameters", None)):
-                    raise ValueError(f"{type(target).__name__} cannot be reset (no reset_parameters)")
                 if not indices:
-                    target.reset_parameters()
+                    _reset_parameters(target, model)
                 else:
                     fresh = copy.deepcopy(target)
-                    fresh.reset_parameters()
+                    _reset_parameters(fresh, model)
                     weight[_rows(weight, axis, indices)] = fresh.weight.detach()[_rows(weight, axis, indices)]
                     bias = getattr(target, "bias", None)
                     if isinstance(bias, th.Tensor):
@@ -2418,6 +2462,54 @@ def _coupled_note(result, module_id: str, asked: int) -> str:
         shown = ", ".join(layers[:4]) + (f" +{len(layers) - 4}" if len(layers) > 4 else "")
         parts.append(f"{len(layers)} coupled layer{'s' if len(layers) != 1 else ''}: {shown}")
     return f" ({'; '.join(parts)})" if parts else ""
+
+
+def _hf_initializer(root):
+    """The ``_init_weights`` of the Hugging Face model in *root*, or None."""
+    if root is None:
+        return None
+    try:
+        for sub in root.modules():
+            if hasattr(sub, "config") and callable(getattr(sub, "_init_weights", None)):
+                return sub._init_weights
+    except Exception:
+        return None
+    return None
+
+
+def _reset_parameters(module, root=None) -> None:
+    """Re-initialize *module* as its model would at creation: a Hugging Face
+    model's own ``_init_weights`` (Gemma's norms start at 0, Llama's at 1,
+    linears at N(0, initializer_range)); else the module's
+    ``reset_parameters``; else a norm's 1-D scale back to ones, other weights
+    to N(0, 0.02) and the bias to zeros."""
+    init = _hf_initializer(root)
+    if init is not None:
+        try:
+            for param in module.parameters(recurse=False):
+                if hasattr(param, "_is_hf_initialized"):
+                    param._is_hf_initialized = False      # else transformers skips it
+            if hasattr(module, "_is_hf_initialized"):
+                module._is_hf_initialized = False
+            init(module)
+            return
+        except Exception as exc:
+            logger.debug(f"[modeling] _init_weights failed on {type(module).__name__}: {exc}")
+    reset = getattr(module, "reset_parameters", None)
+    if callable(reset):
+        reset()
+        return
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, th.Tensor):
+        raise ValueError(f"{type(module).__name__} cannot be reset (no weights)")
+    with th.no_grad():
+        if weight.ndim == 1:
+            weight.fill_(1.0)
+        else:
+            weight.normal_(0.0, 0.02)
+        bias = getattr(module, "bias", None)
+        if isinstance(bias, th.Tensor):
+            bias.zero_()
 
 
 def _note_weight_edit(checkpoints, model) -> None:

@@ -38,6 +38,36 @@ def _to_device(example, device):
     return example
 
 
+def _first_input_tensor(example):
+    if isinstance(example, th.Tensor):
+        return example
+    if isinstance(example, dict):
+        values = example.values()
+    elif isinstance(example, (list, tuple)):
+        values = example
+    else:
+        return None
+    for value in values:
+        found = _first_input_tensor(value)
+        if found is not None:
+            return found
+    return None
+
+
+def _hf_dummy_inputs(model):
+    """A Hugging Face ``PreTrainedModel``'s own example (``dummy_inputs``: a
+    dict of keyword arguments), or None for any other model."""
+    if not hasattr(model, "config") or not hasattr(type(model), "dummy_inputs"):
+        return None
+    try:
+        dummy = model.dummy_inputs
+    except Exception:
+        return None
+    if isinstance(dummy, dict) and dummy and all(isinstance(v, th.Tensor) for v in dummy.values()):
+        return dict(dummy)
+    return None
+
+
 def _example_input(model, device):
     """An input the model accepts, from ``model.input_shape``: token ids for
     models that read them (``vocab_size`` / an integer ``input_dtype``)."""
@@ -160,12 +190,17 @@ class ModelInterface(NetworkWithOps):
 
         # Generate dummy input if not provided and sanity check
         if compute_dependencies:
+            # A Hugging Face model brings its own example (``dummy_inputs``,
+            # a dict of keyword arguments such as ``input_ids``).
+            if dummy_input is None and not hasattr(model, 'input_shape'):
+                dummy_input = _hf_dummy_inputs(model)
             # First ensure that the model has module input_shape
             if not hasattr(model, 'input_shape'):
                 if dummy_input is None:
                     raise ValueError("Model object must have 'input_shape' attribute for proper registration with WeightsLab.")
-                else:
-                    self.model.input_shape = tuple(dummy_input.shape[1:]) # Exclude batch dimension
+                first = _first_input_tensor(dummy_input)
+                if first is not None:
+                    self.model.input_shape = tuple(first.shape[1:]) # Exclude batch dimension
 
             # Move dummy input to the correct device, or create a default one if not provided
             if dummy_input is not None:

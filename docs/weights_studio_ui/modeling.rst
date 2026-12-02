@@ -201,6 +201,72 @@ zoo, or :doc:`../examples/pytorch/shakespeare_char`):
 - Token-id inputs show as tokens, and as text when the model carries its
   alphabet as ``model.itos`` or has a ``decode_tokens`` method.
 
+Hugging Face transformers
+-------------------------
+
+Models from the ``transformers`` library work as they are: wrap the
+``PreTrainedModel`` itself, no adapter.
+
+.. code-block:: bash
+
+   pip install "weightslab[transformers]"
+
+.. code-block:: python
+
+   from transformers import AutoModelForCausalLM, AutoTokenizer
+   from weightslab.components.model_representation import set_tokenizer
+
+   model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B")
+   set_tokenizer(AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B"))
+   model = wl.watch_or_edit(model, flag="model", compute_dependencies=True)
+
+- **Inputs**: without a loader sample or ``dummy_input``, the model's own
+  ``dummy_inputs`` are used. A dict batch (``input_ids``, ``pixel_values``,
+  ``decoder_input_ids`` ...) is passed as keyword arguments.
+- **Outputs**: only the task outputs (``logits``, ``last_hidden_state``,
+  embeddings ...) are kept fixed by an edit; the KV cache, ``hidden_states``,
+  ``attentions`` and router logits are not.
+- **Tokens** show as text through the tokenizer given to ``set_tokenizer``
+  (or a ``model.tokenizer`` attribute).
+- **Reset** uses the model's own initialisation (``_init_weights``), so a
+  Gemma norm resets to 0 and a Llama norm to 1.
+
+What can be pruned or added:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Layer
+     - Prune / add
+   * - Attention q / k / v / o
+     - A whole head. With grouped-query attention (Llama, Mistral, Qwen,
+       Gemma, Falcon ...) a whole key / value group with its query heads.
+       ``num_heads``, ``num_key_value_heads``, ``split_size`` and the like
+       follow the edit.
+   * - MLP (``nn.Linear``, GPT-2 ``Conv1D``)
+     - Any neuron.
+   * - Mixture-of-experts (Mixtral, Qwen-MoE)
+     - The experts' inner neurons, in every expert at once; the number of
+       experts is fixed. ``torch._grouped_mm`` needs aligned rows: edit 4
+       neurons at a time in float32, 8 in bfloat16.
+   * - Embeddings, norms, residual width
+     - Yes, except the vocabulary rows and the model outputs.
+   * - Vision (ViT, Swin, ConvNeXt, ResNet), audio (wav2vec2, Whisper)
+     - Patch / conv channels, attention and MLP as above.
+
+Tested families: GPT-2, GPT-NeoX, GPT-J, OPT, Falcon, Phi, Gemma, Llama,
+Mistral, Qwen2, Qwen3, Mixtral, Mamba, BERT, DeBERTa-v2, T5, Whisper, ViT,
+Swin, ConvNeXt, ResNet, VideoMAE, wav2vec2 and CLIP. Edits are refused, and
+rolled back with the reason, where the forward fixes a size: Bloom's heads
+(ALiBi slopes), Phi-3's fused q/k/v slices, Qwen3's per-head q/k norms (the
+head size), fixed position tables on the residual (BART, VideoMAE) and
+``GroupNorm`` with one group per channel (wav2vec2).
+
+A layer type with its own weight layout can be described with
+``weightslab.utils.layer_layouts.register_layer_layout`` (which axis holds
+the output neurons, and the size attributes to update).
+
 Unusual inputs
 --------------
 
