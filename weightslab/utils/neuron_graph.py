@@ -244,13 +244,16 @@ class NeuronGraph:
         mine = {id(m) for m in model.modules()}
         stack = graph._stack
 
-        def _enter(mod, _args):
+        def _enter(mod, args):
             if id(mod) in mine:
                 stack.append(mod)
+                _track_width_attrs(graph, mod, next(_tensors_in(args), None), _IN_WIDTH_ATTRS)
 
         def _leave(mod, _args, out):
             if stack and stack[-1] is mod:
                 stack.pop()
+            if id(mod) in mine:
+                _track_width_attrs(graph, mod, out if isinstance(out, th.Tensor) else None, _OUT_WIDTH_ATTRS)
             if id(mod) in mine and id(mod) not in graph.module_out and isinstance(out, th.Tensor) \
                     and out.ndim >= 2 and not any(True for _ in mod.parameters(recurse=False)):
                 tags = graph._tag(out)
@@ -269,12 +272,27 @@ class NeuronGraph:
                 h.remove()
             stack.clear()
             model.train(was_training)
+        graph._tie_layers(model)
         for t in _task_outputs(out):
             graph.output_shapes.append(tuple(t.shape))
             for ids in graph._tag(t) or []:
                 graph._pin(ids, "a model output (its size is the task's)")
         graph._finalize()
         return graph
+
+    def _tie_layers(self, model: nn.Module) -> None:
+        """Couple, index by index, the output neurons of layers a forward
+        ties by arithmetic (see ``layer_layouts.register_tied_layers``)."""
+        for mod in model.modules():
+            ids = []
+            for layer in _layouts.tied_layers(mod):
+                target, axis = _primary(layer)
+                tags = self._tag(target) if isinstance(target, th.Tensor) else None
+                if tags and axis < len(tags) and tags[axis] is not None:
+                    ids.append(tags[axis])
+            for other in ids[1:]:
+                if len(other) == len(ids[0]):
+                    self._couple(ids[0], other, f"{type(mod).__name__}: one head size for q, k, v")
 
     def _finalize(self) -> None:
         self._tags, self._keep = {}, []      # free the activations of the trace
@@ -397,11 +415,9 @@ class NeuronGraph:
         if ids is None or n_outer <= 1 or len(ids) % n_outer:
             return
         cells = ids.reshape(n_outer, len(ids) // n_outer)
-        inner = self._fresh(cells.shape[1], why) if cells.shape[1] > 1 else None
-        if inner is None:
-            self._pin(ids, f"{why}: one position per block")
-            return
-        self.grids.append(_Grid(cells, [None, inner], why))
+        # One position per block still grows (an add puts one in every block);
+        # a prune of it would empty the layer and is refused as such.
+        self.grids.append(_Grid(cells, [None, self._fresh(cells.shape[1], why)], why))
 
     def _reshape(self, tags: List[Ids], in_shape, out_shape, name: str) -> List[Ids]:
         """view / reshape / flatten / unflatten / (un)squeeze: match groups of
@@ -701,7 +717,7 @@ def _r_reshape(g, name, args, kwargs, out):
 # self.hidden_dim): when neurons go, the attribute follows. Only a dimension
 # that holds neurons is matched, and every edit is re-run (an attribute
 # matched by mistake makes the model fail, and the edit is rolled back).
-_HEAD_ATTRS = ("n_heads", "num_heads", "n_head", "num_attention_heads", "num_key_value_heads",
+_HEAD_ATTRS = ("heads", "n_heads", "num_heads", "n_head", "num_attention_heads", "num_key_value_heads",
                "num_kv_heads", "n_kv_heads", "inner_dim", "all_head_size", "split_size",
                # widths a module reshapes with: reshape(-1, self.hidden_dim)
                "hidden_dim", "hidden_size", "embed_dim", "intermediate_dim", "intermediate_size")
@@ -714,9 +730,36 @@ def _track_size_attrs(g, o: th.Tensor, tags: List[Ids]) -> None:
             if not isinstance(value, int) or isinstance(value, bool) or value < 2:
                 continue
             for d, size in enumerate(o.shape):
-                if int(size) == value and d < len(tags) and tags[d] is not None                         and not any(m is mod and a == attr for m, a, _, _ in g.shape_attrs):
+                if int(size) == value and d < len(tags) and tags[d] is not None \
+                        and not any(m is mod and a == attr for m, a, _, _ in g.shape_attrs):
                     g.shape_attrs.append((mod, attr, [tags[d]], (value,)))
                     break
+
+
+# A module's own record of the width it runs on (diffusers' Downsample2D
+# asserts ``x.shape[1] == self.channels``): matched against the channel /
+# feature dim of its input (output for ``out_channels``) when that dim holds
+# neurons. torch.nn layers are left alone -- their sizes follow the weights.
+_IN_WIDTH_ATTRS = ("channels", "in_channels", "num_channels", "in_features")
+_OUT_WIDTH_ATTRS = ("out_channels", "out_features")
+
+
+def _track_width_attrs(g, mod: nn.Module, x: Optional[th.Tensor], attrs) -> None:
+    if x is None or x.ndim < 2 or type(mod).__module__.startswith("torch."):
+        return
+    tags = g._tag(x)
+    if not tags:
+        return
+    for attr in attrs:
+        value = mod.__dict__.get(attr)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 2:
+            continue
+        if any(m is mod and a == attr for m, a, _, _ in g.shape_attrs):
+            continue
+        for d in dict.fromkeys((1, x.ndim - 1)):
+            if int(x.shape[d]) == value and d < len(tags) and tags[d] is not None:
+                g.shape_attrs.append((mod, attr, [tags[d]], (value,)))
+                break
 
 
 @_rule("expand", "expand_as", "broadcast_to")
@@ -1512,7 +1555,17 @@ class NeuronEditor:
         reasons = [g._pinned_roots.get(int(g._roots[n])) for n in nodes.tolist()]
         if all(reasons):
             return reasons[0]
-        return None
+        # Free on its own, but what it drags along may be fixed (a model
+        # output reached through a reshape grid): ask the closure.
+        free = next(n for n, why in zip(nodes.tolist(), reasons) if not why)
+        why = None
+        for strategy in range(3):
+            try:
+                self._closure([int(free)], strategy)
+                return None
+            except NeuronEditError as exc:
+                why = why or str(exc).replace("these neurons cannot change: ", "")
+        return why
 
     def editable(self, module: nn.Module) -> bool:
         return self.pinned_reason(module) is None

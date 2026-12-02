@@ -2116,6 +2116,142 @@ class NanoGPT(nn.Module):
         return self.lm_head(x)
 
 
+# --- Hugging Face transformers / diffusers (optional) ---
+#
+# Tiny random models from the two libraries, each behind a plain
+# ``forward(tensor) -> tensor`` so every zoo sweep (Modeling, edit / retrain /
+# restore, projection ...) runs them like the models above. A class exists only
+# when its library is installed.
+
+try:
+    import transformers as _hf
+except Exception:  # pragma: no cover - optional dependency
+    _hf = None
+try:
+    import diffusers as _diffusers
+except Exception:  # pragma: no cover - optional dependency
+    _diffusers = None
+
+_HF_TEXT = dict(hidden_size=32, num_hidden_layers=2, num_attention_heads=4, intermediate_size=64,
+                vocab_size=64, max_position_embeddings=32)
+
+
+class _HFTokenModel(nn.Module):
+    """Token ids (B, T) -> logits; ``self.hf`` is the Hugging Face model."""
+
+    def __init__(self, hf_model, task_type="language_modeling", vocab_size=64, block_size=12):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.block_size = block_size
+        self.input_dtype = torch.long
+        self.input_shape = (1, block_size)
+        self.task_type = task_type
+        self.hf = hf_model
+
+    def forward(self, idx):
+        return self.hf(input_ids=idx, use_cache=False).logits
+
+
+if _hf is not None:
+
+    class HFGPT2(_HFTokenModel):
+        """GPT-2: fused c_attn in a ``Conv1D`` (weight stored (in, out))."""
+
+        def __init__(self):
+            super().__init__(_hf.GPT2LMHeadModel(_hf.GPT2Config(n_embd=32, n_layer=2, n_head=4, vocab_size=64,
+                                                                n_positions=32)))
+
+    class HFLlama(_HFTokenModel):
+        """Llama with grouped-query attention (4 query heads, 2 key/value heads)."""
+
+        def __init__(self):
+            super().__init__(_hf.LlamaForCausalLM(_hf.LlamaConfig(num_key_value_heads=2, **_HF_TEXT)))
+
+    class HFQwen2(_HFTokenModel):
+        """Qwen2: GQA, q/k/v biases, untied head."""
+
+        def __init__(self):
+            super().__init__(_hf.Qwen2ForCausalLM(_hf.Qwen2Config(num_key_value_heads=2, tie_word_embeddings=False,
+                                                                  **_HF_TEXT)))
+
+    class HFMixtral(_HFTokenModel):
+        """Mixtral: 4 experts, top-2 routing (3-D expert weights)."""
+
+        def __init__(self):
+            super().__init__(_hf.MixtralForCausalLM(_hf.MixtralConfig(num_key_value_heads=2, num_local_experts=4,
+                                                                      num_experts_per_tok=2, **_HF_TEXT)))
+
+    class HFBert(_HFTokenModel):
+        """BERT sequence classifier (3 classes)."""
+
+        def __init__(self):
+            super().__init__(_hf.BertForSequenceClassification(_hf.BertConfig(num_labels=3, **_HF_TEXT)),
+                             task_type="classification")
+
+        def forward(self, idx):
+            return self.hf(input_ids=idx).logits
+
+    class HFT5(_HFTokenModel):
+        """T5 encoder-decoder (relative position bias); the ids feed both sides."""
+
+        def __init__(self):
+            super().__init__(_hf.T5ForConditionalGeneration(_hf.T5Config(
+                d_model=32, d_ff=64, num_layers=2, num_decoder_layers=2, num_heads=4, d_kv=8, vocab_size=64)))
+
+        def forward(self, idx):
+            return self.hf(input_ids=idx, decoder_input_ids=idx, use_cache=False).logits
+
+    class HFViT(nn.Module):
+        """ViT image classifier (32 px, 8 px patches, 10 classes)."""
+
+        def __init__(self):
+            super().__init__()
+            self.input_shape = (1, 3, 32, 32)
+            self.task_type = "classification"
+            self.hf = _hf.ViTForImageClassification(_hf.ViTConfig(image_size=32, patch_size=8, num_labels=10,
+                                                                   **{k: v for k, v in _HF_TEXT.items()
+                                                                      if k not in ("vocab_size",
+                                                                                   "max_position_embeddings")}))
+
+        def forward(self, x):
+            return self.hf(pixel_values=x).logits
+
+
+if _diffusers is not None:
+
+    class DiffusersUNet2D(nn.Module):
+        """A diffusers ``UNet2DModel`` denoiser (GroupNorm, attention block,
+        time embedding) at a fixed timestep: noisy image -> predicted noise."""
+
+        def __init__(self):
+            super().__init__()
+            self.input_shape = (1, 3, 16, 16)
+            self.unet = _diffusers.UNet2DModel(
+                sample_size=16, in_channels=3, out_channels=3, layers_per_block=1, block_out_channels=(16, 32),
+                down_block_types=("DownBlock2D", "AttnDownBlock2D"), up_block_types=("AttnUpBlock2D", "UpBlock2D"),
+                norm_num_groups=8)
+
+        def forward(self, x):
+            t = torch.full((x.shape[0],), 10, dtype=torch.long, device=x.device)
+            return self.unet(x, t).sample
+
+    class DiffusersDiT(nn.Module):
+        """A diffusers DiT (adaLN-zero transformer over 2x2 latent patches) at a
+        fixed timestep and class: latent -> predicted noise."""
+
+        def __init__(self):
+            super().__init__()
+            self.input_shape = (1, 4, 8, 8)
+            self.dit = _diffusers.DiTTransformer2DModel(
+                num_attention_heads=2, attention_head_dim=16, in_channels=4, out_channels=4, num_layers=2,
+                sample_size=8, patch_size=2, num_embeds_ada_norm=1000)
+
+        def forward(self, x):
+            t = torch.full((x.shape[0],), 10, dtype=torch.long, device=x.device)
+            labels = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+            return self.dit(x, timestep=t, class_labels=labels).sample
+
+
 if __name__ == "__main__":
     model = Yolov11()
 
