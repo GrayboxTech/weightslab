@@ -315,6 +315,14 @@ def extract_in_out_params(module: nn.Module) -> List[int | str]:
     For single weight tensor (e.g., nn.BatchNorm), in=out.
     """
 
+    # 0. A registered layout (transformers' Conv1D: weight (in, out))
+    from weightslab.utils.layer_layouts import layout_of
+    layout = layout_of(module)
+    if layout is not None and layout.in_out is not None:
+        if layout.out_axis == 1:
+            module.wl_transposed = True
+        return layout.in_out(module)
+
     # 1. Like Linear Layers use 'features' template
     if hasattr(module, 'in_features') and hasattr(module, 'out_features'):
         in_dim = module.in_features

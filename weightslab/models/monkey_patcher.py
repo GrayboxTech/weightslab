@@ -1,4 +1,5 @@
 import types
+import torch
 import logging
 import torch.nn as nn
 
@@ -67,11 +68,16 @@ def monkey_patch_modules(module: nn.Module):
     # --- Step 4: Wrap the 'forward' Method ---
     original_forward = module.forward
 
-    def wrapped_forward(self, input):
-        activation_map = original_forward(input)
+    def wrapped_forward(self, *args, **kwargs):
+        # Any signature: HF layers take more than the tensor (a rotary
+        # embedding's forward(x, position_ids), a norm called by keyword).
+        activation_map = original_forward(*args, **kwargs)
+        data = args[0] if args else next(iter(kwargs.values()), None)
+        if not isinstance(activation_map, torch.Tensor) or not isinstance(data, torch.Tensor):
+            return activation_map        # (cos, sin) and the like: no neuron op applies
         output = self.perform_layer_op(
             activation_map=activation_map,
-            data=input
+            data=data
         )
         return output
     module.forward = types.MethodType(wrapped_forward, module) # Monkey patch

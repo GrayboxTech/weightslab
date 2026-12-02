@@ -48,6 +48,7 @@ import numpy as np
 import torch as th
 import torch.nn as nn
 from torch.overrides import TorchFunctionMode
+from weightslab.utils import layer_layouts as _layouts
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +269,7 @@ class NeuronGraph:
                 h.remove()
             stack.clear()
             model.train(was_training)
-        for t in _tensors_in(out):
+        for t in _task_outputs(out):
             graph.output_shapes.append(tuple(t.shape))
             for ids in graph._tag(t) or []:
                 graph._pin(ids, "a model output (its size is the task's)")
@@ -498,6 +499,28 @@ def _tensors_in(obj, _depth: int = 0):
             yield from _tensors_in(v, _depth + 1)
 
 
+# A Hugging Face ModelOutput also returns what the model computed on the way
+# (caches, hidden states, attention maps, the encoder's output of a seq2seq):
+# their sizes follow the model, only the others are the task's.
+_AUX_OUTPUTS = ("past_key_values", "hidden_states", "attentions", "cross_attentions",
+                "encoder_last_hidden_state", "encoder_hidden_states", "encoder_attentions",
+                "decoder_hidden_states", "decoder_attentions", "text_model_output",
+                "vision_model_output", "router_logits", "aux_loss", "mems", "cache_params",
+                "rope_deltas", "image_hidden_states", "audio_hidden_states")
+
+
+def _task_outputs(out) -> List[th.Tensor]:
+    """The tensors of a model's output whose sizes are the task's."""
+    if isinstance(out, dict) and type(out).__module__.startswith("transformers"):
+        keep = [k for k in out.keys() if k not in _AUX_OUTPUTS
+                and not str(k).endswith(("_hidden_states", "_attentions"))
+                and "cache" not in str(k) and "past" not in str(k)       # "cache" in transformers >= 5
+                and not type(out[k]).__name__.endswith("Cache")]
+        if keep:
+            return [t for k in keep for t in _tensors_in(out[k])]
+    return list(_tensors_in(out))
+
+
 def _signature(model: nn.Module) -> Tuple:
     return tuple((id(t), tuple(t.shape)) for t in model.parameters()) +         tuple((id(t), tuple(t.shape)) for t in model.buffers())
 
@@ -665,10 +688,35 @@ def _r_reshape(g, name, args, kwargs, out):
     new = g._reshape(tags, x.shape, o.shape, name)
     g._set(o, new)
     mod = g._stack[-1] if g._stack else None
+    if name not in ("squeeze", "squeeze_", "unsqueeze", "unsqueeze_", "flatten", "ravel"):
+        _track_size_attrs(g, o, new)
     if name == "unflatten" and isinstance(mod, nn.Unflatten):
         d = int(mod.dim) % x.ndim
         k = len(tuple(mod.unflattened_size))
         g.shape_attrs.append((mod, "unflattened_size", new[d:d + k], tuple(int(v) for v in o.shape[d:d + k])))
+
+
+# Size attributes modules keep and reshape / split with -- view(B, T,
+# self.n_heads, self.d_kv), split(self.split_size), reshape(-1,
+# self.hidden_dim): when neurons go, the attribute follows. Only a dimension
+# that holds neurons is matched, and every edit is re-run (an attribute
+# matched by mistake makes the model fail, and the edit is rolled back).
+_HEAD_ATTRS = ("n_heads", "num_heads", "n_head", "num_attention_heads", "num_key_value_heads",
+               "num_kv_heads", "n_kv_heads", "inner_dim", "all_head_size", "split_size",
+               # widths a module reshapes with: reshape(-1, self.hidden_dim)
+               "hidden_dim", "hidden_size", "embed_dim", "intermediate_dim", "intermediate_size")
+
+
+def _track_size_attrs(g, o: th.Tensor, tags: List[Ids]) -> None:
+    for mod in g._stack[-1:]:          # the module running the op, not its parents
+        for attr in _HEAD_ATTRS:
+            value = mod.__dict__.get(attr)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 2:
+                continue
+            for d, size in enumerate(o.shape):
+                if int(size) == value and d < len(tags) and tags[d] is not None                         and not any(m is mod and a == attr for m, a, _, _ in g.shape_attrs):
+                    g.shape_attrs.append((mod, attr, [tags[d]], (value,)))
+                    break
 
 
 @_rule("expand", "expand_as", "broadcast_to")
@@ -890,6 +938,9 @@ def _r_split(g, name, args, kwargs, out):
         new[d] = None if ids is None else ids[offset:offset + s]
         g._set(p, new)
         offset += s
+    if name == "split" and ids is not None and len(set(sizes)) == 1:
+        # x.split(self.split_size): the attribute follows the parts' size
+        _track_size_attrs(g, parts[0], g._tag(parts[0]))
 
 
 @_rule("cat", "concat", "concatenate", "hstack", "vstack")
@@ -941,8 +992,28 @@ def _r_stack(g, name, args, kwargs, out):
 def _role(g, tensor: Optional[th.Tensor], dim: int, role: str) -> None:
     if isinstance(tensor, th.Tensor):
         space = g.space_of(tensor, dim)
+        if space is None:
+            # A view of a parameter (``x @ self.weight.T``, Falcon's linear):
+            # the parameter's dimension its tags come from.
+            ids = g._tag(tensor)[dim] if 0 <= dim < tensor.ndim else None
+            space = _space_of_ids(g, ids)
         if space is not None:
             space.role = role
+
+
+def _space_of_ids(g, ids: Ids) -> Optional["_Space"]:
+    """The parameter / buffer dimension that *ids* is exactly, else None."""
+    if ids is None or not len(ids):
+        return None
+    first = int(ids[0])
+    if first < 0:
+        return None
+    for space in g.spaces:
+        if space.offset <= first < space.offset + space.size:
+            if space.kind in ("param", "buffer") and len(ids) == space.size and                     int(ids[-1]) == space.offset + space.size - 1:
+                return space
+            return None
+    return None
 
 
 @_rule("linear")
@@ -1173,8 +1244,32 @@ def _r_addmm(g, name, args, kwargs, out):
         return
     tags = _matmul_tags(g, a, b, name)
     tmp = th.empty(o.shape, device="meta")
-    g._tags[id(tmp)] = (tmp, tags)
+    # The product's tags, then the bias added to it (transformers' Conv1D is
+    # addmm(bias, x, weight)).
+    g._set(tmp, tags if tags is not None and len(tags) == o.ndim else [None] * o.ndim)
     g._set(o, g._elementwise(o.shape, [tmp, base], name))
+
+
+@_rule("_grouped_mm", "grouped_mm", "_grouped_mm_fallback")
+def _r_grouped_mm(g, name, args, kwargs, out):
+    """Mixture-of-experts matmul (transformers' experts, torch._grouped_mm):
+    ``input (S, in) @ weight (E, in, out)``, the rows of *input* sorted by
+    expert. Each expert is a linear layer: its input neurons meet the
+    input's, its output neurons are the output's. The expert axis is fixed."""
+    a = _arg(args, kwargs, 0, "input")
+    b = _arg(args, kwargs, 1, "weight", None)
+    if b is None:
+        b = _arg(args, kwargs, 1, "mat2", None)
+    o = next(_tensors_in(out), None)
+    if not isinstance(a, th.Tensor) or not isinstance(b, th.Tensor) or o is None:
+        return
+    at, bt = g._tag(a), g._tag(b)
+    g._couple(at[-1], bt[-2], f"`{name}` contraction")
+    _role(g, b, b.ndim - 2, "in")
+    _role(g, b, b.ndim - 1, "out")
+    if b.ndim == 3:
+        g._pin(bt[0], "the experts of a mixture (their number is the router's)")
+    g._set(o, [at[0] if a.ndim == 2 else None] * (o.ndim - 1) + [bt[-1]])
 
 
 @_rule("einsum")
@@ -1215,8 +1310,19 @@ def _r_sdpa(g, name, args, kwargs, out):
     for d in range(nb):
         for other, ot in ((k, kt), (v, vt)):
             kd = d - (nb - (other.ndim - 2))
-            if kd >= 0 and int(other.shape[kd]) == int(q.shape[d]) and int(q.shape[d]) > 1:
+            if kd < 0:
+                continue
+            hq, hk = int(q.shape[d]), int(other.shape[kd])
+            if hk == hq and hq > 1:
                 g._couple(qt[d], ot[kd], "attention heads")
+            elif d == nb - 1 and hk > 1 and hq > hk and hq % hk == 0 and qt[d] is not None:
+                # Grouped-query attention (enable_gqa): query head i reads
+                # key / value head i // (hq / hk) -- the query heads are a
+                # (kv heads, queries per kv head) grid whose outer axis is
+                # the key / value heads.
+                outer, _ = _gqa_axes(g, qt[d], hk, hq // hk)
+                if outer is not None and ot[kd] is not None:
+                    g._couple(outer, ot[kd], "grouped-query attention heads")
     if isinstance(mask, th.Tensor):
         mt = g._tag(mask)
         target = list(qt[:-2]) + [qt[-2], kt[-2]]
@@ -1226,6 +1332,21 @@ def _r_sdpa(g, name, args, kwargs, out):
                 g._couple(target[lead + j], mt[j], "attention mask")
     if o is not None:
         g._set(o, list(qt[:-1]) + [vt[-1]])
+
+
+def _gqa_axes(g, q_heads, n_kv: int, n_rep: int):
+    """The (kv head, query in group) axes of the query heads *q_heads*: the
+    grid made by an earlier call (the key and the value share it), else a
+    new one."""
+    for grid in g.grids:
+        if grid.why == "grouped-query attention" and grid.cells.shape == (n_kv, n_rep)                 and np.array_equal(grid.cells.ravel(), q_heads):
+            return grid.axes[0], grid.axes[1]
+    cells = np.asarray(q_heads).reshape(n_kv, n_rep)
+    # The queries per kv head stay fixed (the attention module keeps
+    # num_key_value_groups): a head goes with its whole group.
+    axes = [g._fresh(n_kv, "grouped-query attention"), None]
+    g.grids.append(_Grid(cells, axes, "grouped-query attention"))
+    return axes[0], axes[1]
 
 
 def _spatial_rule(g, name, args, kwargs, out):
@@ -1302,13 +1423,16 @@ def _r_like(g, name, args, kwargs, out):
 # Edits
 # =============================================================================
 def neuron_axis(module: nn.Module) -> int:
-    """The axis of ``module.weight`` that lists its output neurons."""
-    if isinstance(module, (nn.modules.conv._ConvTransposeNd, nn.Embedding)):
-        return 1
-    return 0
+    """The axis of ``module.weight`` that lists its output neurons
+    (``weightslab.utils.layer_layouts``: torch's layers, transformers'
+    ``Conv1D``, and any registered layout)."""
+    return _layouts.out_axis(module)
 
 
 def _primary_name(module: nn.Module) -> str:
+    named = _layouts.primary_param(module)
+    if named and isinstance(getattr(module, named, None), th.Tensor):
+        return named
     w = getattr(module, "weight", None)
     if isinstance(w, th.Tensor) and w.ndim > 0:
         return "weight"
@@ -1319,6 +1443,10 @@ def _primary_name(module: nn.Module) -> str:
 
 
 def _primary(module: nn.Module) -> Tuple[Optional[th.Tensor], int]:
+    named = _layouts.primary_param(module)
+    p = getattr(module, named, None) if named else None
+    if isinstance(p, th.Tensor) and p.ndim > 0:
+        return p, min(neuron_axis(module), p.ndim - 1)
     w = getattr(module, "weight", None)
     if isinstance(w, th.Tensor) and w.ndim > 0:
         return w, neuron_axis(module) if w.ndim > 1 else 0
@@ -1467,7 +1595,10 @@ class NeuronEditor:
                 hit = sum(1 for n in ids.tolist() if n in nodes)
                 new.append(size - hit if op == "prune" else size + hit * count)
             if tuple(new) != tuple(sizes) and not any(o is mod and a == attr for o, a, _ in out):
-                out.append((mod, attr, tuple(new)))
+                value = tuple(new)
+                if isinstance(getattr(mod, attr, None), int) and len(value) == 1:
+                    value = int(value[0])          # n_heads, inner_dim ...
+                out.append((mod, attr, value))
         return out
 
     def _by_tensor(self, nodes: Iterable[int]) -> Dict[str, List[int]]:
@@ -1563,6 +1694,12 @@ class NeuronEditor:
         # The most telling reason: the model failing to run, else a refusal.
         crash = next((e for e in failures if not isinstance(e, NeuronEditError)), None)
         if crash is not None:
+            if "multiple of 16 bytes" in str(crash):
+                # torch._grouped_mm (transformers' mixture-of-experts) wants
+                # every width aligned on 16 bytes.
+                raise NeuronEditError(
+                    f"the model does not run after this {op}: its experts' grouped matmul needs widths in "
+                    "multiples of 16 bytes -- edit 4 neurons at a time (float32), 8 (bfloat16)")
             raise NeuronEditError(f"the model does not run after this {op} ({crash}); its forward "
                                   "probably hard-codes a size -- derive it from the tensors instead")
         raise failures[0] if failures else NeuronEditError(f"nothing to {op}")
@@ -1607,7 +1744,9 @@ class _Snapshot:
                 if mod not in mods:
                     mods.append(mod)
         for mod in mods:
-            self.attrs.append((mod, {a: getattr(mod, a) for a in _SIZE_ATTRS if a in mod.__dict__}))
+            layout = _layouts.layout_of(mod)
+            names = _SIZE_ATTRS + (tuple(layout.size_attrs) if layout is not None else ())
+            self.attrs.append((mod, {a: getattr(mod, a) for a in names if a in mod.__dict__}))
             frozen = getattr(mod, "_wl_frozen_rows", None)
             if frozen is not None:
                 frozen.restore(mod)
@@ -1716,7 +1855,9 @@ def _apply(model: nn.Module, plan: Dict[_Space, List[int]], op: str, count: int)
 def _sync_attrs(mod: nn.Module, was_depthwise: bool = False) -> None:
     w = getattr(mod, "weight", None)
     w = w if isinstance(w, th.Tensor) else None
-    if isinstance(mod, nn.Linear) and w is not None:
+    if _layouts.sync_sizes(mod, w):
+        pass
+    elif isinstance(mod, nn.Linear) and w is not None:
         mod.out_features, mod.in_features = int(w.shape[0]), int(w.shape[1])
     elif isinstance(mod, nn.modules.conv._ConvNd) and w is not None:
         if was_depthwise:
