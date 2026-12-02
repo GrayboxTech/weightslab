@@ -13,6 +13,7 @@ Inputs are shrunk to 64 px where a model accepts it, so the sweep stays in
 minutes; token models (``vocab_size``) get token ids.
 """
 import inspect
+import os
 import unittest
 from unittest import mock
 
@@ -126,6 +127,9 @@ def discover():
             continue
         if getattr(model, "input_shape", None):
             found.append((name, model))
+    only = os.environ.get("WL_ZOO_ONLY")   # debugging: a comma-separated subset
+    if only:
+        found = [row for row in found if row[0] in only.split(",")]
     return sorted(found, key=lambda row: row[0])
 
 
@@ -133,7 +137,8 @@ def discover():
 class TestModelingOnTheZoo(unittest.TestCase):
     def test_every_feature_on_every_zoo_model(self):
         models = discover()
-        self.assertGreater(len(models), 20)
+        if not os.environ.get("WL_ZOO_ONLY"):
+            self.assertGreater(len(models), 20)
         for name, model in models:
             with self.subTest(model=name):
                 self._sweep(name, model)
@@ -191,7 +196,14 @@ class TestModelingOnTheZoo(unittest.TestCase):
         for layer_type, node_id in by_type.items():
             for op in ("prune", "add"):
                 try:
-                    mr.edit_layer(model, node_id, op, neuron_indices=[0], count=1, manager=rep)
+                    try:
+                        mr.edit_layer(model, node_id, op, neuron_indices=[0], count=1, manager=rep)
+                    except ValueError as exc:
+                        # Mixture-of-experts grouped matmuls need aligned
+                        # widths: the refusal says how many to edit at once.
+                        if "edit 4 neurons at a time" not in str(exc):
+                            raise
+                        mr.edit_layer(model, node_id, op, neuron_indices=[0, 1, 2, 3], count=4, manager=rep)
                 except ValueError as exc:
                     if op == "prune" and "every neuron" in str(exc):
                         continue

@@ -152,6 +152,62 @@ class TestDiffusion(_Pipeline, unittest.TestCase):
         self.pipeline(_Image(dit, (4, 8, 8), call=call))
 
 
+@unittest.skipUnless(HAS["diffusers"], "diffusers not installed")
+class TestDiffusersNeuronEdits(unittest.TestCase):
+    """Neuron prune / add through what diffusers' forwards fix by arithmetic."""
+
+    def _editor(self, model):
+        from weightslab.utils.neuron_graph import NeuronEditor
+        x = th.randn((1,) + tuple(model.input_shape[1:]))
+        model.eval()
+        with th.no_grad():
+            ref = model(x).shape
+        return NeuronEditor(model, x), x, ref
+
+    def test_unet_channels_follow_groups_and_downsampler(self):
+        from weightslab.examples.utils.baseline_models.pytorch import models as zoo
+        th.manual_seed(0)
+        model = zoo.DiffusersUNet2D()
+        ed, x, ref = self._editor(model)
+        down = model.unet.down_blocks[0].downsamplers[0]
+        before = down.channels
+        # GroupNorm(8 groups) over 16 channels: one channel goes in every group.
+        ed.prune(model.unet.conv_in, [0])
+        self.assertEqual(model.unet.conv_in.out_channels, 8)
+        self.assertEqual(down.channels, before - 8)          # Downsample2D asserts it
+        self.assertEqual(model(x).shape, ref)
+        # One channel per group left: an add still puts one in every group.
+        ed.add(model.unet.conv_in, 1)
+        self.assertEqual(model.unet.conv_in.out_channels, 16)
+        self.assertEqual(model(x).shape, ref)
+
+    def test_unet_attention_heads_follow(self):
+        from weightslab.examples.utils.baseline_models.pytorch import models as zoo
+        th.manual_seed(0)
+        model = zoo.DiffusersUNet2D()
+        ed, x, ref = self._editor(model)
+        attn = model.unet.down_blocks[1].attentions[0]
+        heads = attn.heads
+        ed.prune(attn.to_k, [0])
+        widths = {attn.to_q.out_features, attn.to_k.out_features, attn.to_v.out_features}
+        self.assertEqual(len(widths), 1, "to_q / to_k / to_v share one head size")
+        self.assertLessEqual(attn.heads, heads)
+        self.assertEqual(model(x).shape, ref)
+
+    def test_dit_qkv_move_together(self):
+        from weightslab.examples.utils.baseline_models.pytorch import models as zoo
+        th.manual_seed(0)
+        model = zoo.DiffusersDiT()
+        ed, x, ref = self._editor(model)
+        attn = model.dit.transformer_blocks[0].attn1
+        for op in ("prune", "add"):
+            ed.prune(attn.to_v, [0]) if op == "prune" else ed.add(attn.to_v, 1)
+            self.assertEqual(len({attn.to_q.out_features, attn.to_k.out_features, attn.to_v.out_features}), 1, op)
+            self.assertEqual(model(x).shape, ref, op)
+        # The last projection writes the model output: not offered.
+        self.assertIsNotNone(ed.pinned_reason(model.dit.proj_out_2))
+
+
 class TestPatchedForwardSignatures(unittest.TestCase):
     """WeightsLab wraps every leaf layer's forward; the wrapper must take any
     signature (Hugging Face's rotary embedding is forward(x, position_ids) and

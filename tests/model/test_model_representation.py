@@ -121,7 +121,14 @@ class TestZooArchitectures(unittest.TestCase):
                 self.assertTrue(any(e["target"] == mr.OUTPUT_NODE for e in arch["edges"]), name)
                 seen = reachable_from(arch["edges"], mr.INPUT_NODE)
                 unreachable = [n["id"] for n in layers if n["id"] not in seen]
-                # A layer fed only by parameters/constants (no input tensor) is legit.
+                # A branch fed only by parameters / constants (a timestep
+                # embedding, position embeddings read from a buffer) starts at a
+                # layer nothing feeds; it is legit when it reaches the output.
+                fed = {e["target"] for e in arch["edges"]}
+                for start in [u for u in unreachable if u not in fed]:
+                    branch = reachable_from(arch["edges"], start) | {start}
+                    if mr.OUTPUT_NODE in branch:
+                        unreachable = [u for u in unreachable if u not in branch]
                 self.assertLessEqual(len(unreachable), max(1, len(layers) // 20),
                                      f"{name}: unreachable {unreachable[:5]}")
 

@@ -108,7 +108,8 @@ def _is_hf_experts(module: nn.Module) -> bool:
     # gpt-oss ...): down_proj (experts, hidden, intermediate) next to
     # gate_up_proj / up_proj (experts, [2 x] intermediate, hidden).
     down = module._parameters.get("down_proj") if hasattr(module, "_parameters") else None
-    return isinstance(down, th.Tensor) and down.ndim == 3 and         any(isinstance(module._parameters.get(n), th.Tensor) for n in ("gate_up_proj", "up_proj"))
+    return isinstance(down, th.Tensor) and down.ndim == 3 and \
+        any(isinstance(module._parameters.get(n), th.Tensor) for n in ("gate_up_proj", "up_proj"))
 
 
 def _sync_hf_experts(module: nn.Module, weight: Optional[th.Tensor]) -> None:
@@ -123,3 +124,37 @@ def _sync_hf_experts(module: nn.Module, weight: Optional[th.Tensor]) -> None:
 register_layer_layout(LayerLayout(
     matches=_is_hf_experts, out_axis=2, primary="down_proj", sync=_sync_hf_experts,
     size_attrs=("intermediate_dim",), name="transformers experts"))
+
+
+# ---------------------------------------------------------------------------
+# Layers whose neurons must move together
+# ---------------------------------------------------------------------------
+# A forward can tie layers by arithmetic the trace cannot see: diffusers'
+# attention takes ``head_dim = key.shape[-1] // heads`` and views q, k AND v
+# with it, so to_q, to_k and to_v keep one width, neuron for neuron.
+_TIED: List[Tuple[Callable[[nn.Module], bool], Callable[[nn.Module], List[nn.Module]]]] = []
+
+
+def register_tied_layers(matches: Callable[[nn.Module], bool],
+                         layers: Callable[[nn.Module], List[nn.Module]]) -> None:
+    """For a module that *matches*, the output neurons of ``layers(module)``
+    are coupled index by index (pruning neuron i of one prunes it in all)."""
+    _TIED.insert(0, (matches, layers))
+
+
+def tied_layers(module: nn.Module) -> List[nn.Module]:
+    for matches, layers in _TIED:
+        try:
+            if matches(module):
+                return [m for m in layers(module) if isinstance(m, nn.Module)]
+        except Exception:
+            continue
+    return []
+
+
+def _is_diffusers_attention(module: nn.Module) -> bool:
+    return type(module).__module__.startswith("diffusers") and all(
+        isinstance(getattr(module, n, None), nn.Module) for n in ("to_q", "to_k", "to_v"))
+
+
+register_tied_layers(_is_diffusers_attention, lambda m: [m.to_q, m.to_k, m.to_v])

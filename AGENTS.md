@@ -211,9 +211,16 @@ Conventions that matter for correctness:
   skipped when the library is missing): timm ViT / DeiT / Swin; torchvision
   ViT; diffusers UNet2DModel / UNet2DConditionModel / DiT -- graph,
   representation, details, compare, freeze / perturb / reset on every layer;
-  prune / add on MLP and embedding neurons, refused (rolled back) for conv
-  channels under a `GroupNorm` (UNets). A layer without `reset_parameters`
-  resets to ones (1-D scales) or N(0, 0.02).
+  prune / add on every diffusers UNet / DiT layer but the output: a
+  `GroupNorm` channel goes in every group, diffusers' `to_q` / `to_k` /
+  `to_v` move together (`layer_layouts.register_tied_layers`), and module
+  width attributes (`channels`, `heads` ...) follow. A layer without
+  `reset_parameters` resets to ones (1-D scales) or N(0, 0.02).
+  **Baseline zoo** (`examples/utils/baseline_models/pytorch/models.py`):
+  `HFGPT2`, `HFLlama`, `HFQwen2`, `HFMixtral`, `HFBert`, `HFT5`, `HFViT`,
+  `DiffusersUNet2D`, `DiffusersDiT` (defined only when the library is
+  installed) go through every zoo sweep -- Modeling, edit / retrain /
+  restore, projection.
   **Neuron prune / add on any model** (`weightslab/utils/neuron_graph.py`,
   built by `compute_dependencies=True`): one forward on the example input
   under a `TorchFunctionMode` says which index of which parameter / buffer goes

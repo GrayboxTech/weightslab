@@ -150,6 +150,7 @@ utest = [
   "pytorch-lightning>=2.2,<3",
   "tensorboard>=2.14,<3",
   "transformers>=4.46",
+  "diffusers>=0.30",
   "pytest>=9.0.2",
 ]
 

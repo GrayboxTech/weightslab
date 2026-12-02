@@ -265,7 +265,19 @@ head size), fixed position tables on the residual (BART, VideoMAE) and
 
 A layer type with its own weight layout can be described with
 ``weightslab.utils.layer_layouts.register_layer_layout`` (which axis holds
-the output neurons, and the size attributes to update).
+the output neurons, and the size attributes to update);
+``register_tied_layers`` couples layers a forward ties by arithmetic.
+
+Diffusion models
+----------------
+
+diffusers' ``UNet2DModel``, ``UNet2DConditionModel`` and DiT work the same
+way: wrap the denoiser in a module that calls it at a timestep (see
+``DiffusersUNet2D`` / ``DiffusersDiT`` in the baseline zoo). Every layer but
+the output can be pruned or grown: a channel under a ``GroupNorm`` goes in
+every group (so the groups stay equal), ``to_q`` / ``to_k`` / ``to_v`` keep
+one head size, and the blocks' own width attributes (``channels``,
+``heads``) follow the edit.
 
 Unusual inputs
 --------------
