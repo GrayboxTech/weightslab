@@ -42,6 +42,12 @@ from weightslab.components.checkpoint_manager import CheckpointManager
 from weightslab.utils import layer_layouts
 from weightslab.utils import neuron_graph as NG
 
+try:  # own CI job (test-modeling): these sweeps alone outlast the main test job
+    import pytest
+    pytestmark = pytest.mark.modeling_sweep
+except ImportError:  # unittest runs need no marker
+    pass
+
 H, L, NH, KV, FF, V, P = 64, 2, 4, 2, 128, 128, 64
 
 

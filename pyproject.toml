@@ -236,6 +236,7 @@ cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true 
 [tool.pytest.ini_options]
 markers = [
     "scale: large-history robustness tests (sweep-scale fixtures; deselect with -m 'not scale')",
+    "modeling_sweep: whole-zoo / Hugging Face / diffusers Modeling sweeps (own CI job; deselect with -m 'not modeling_sweep')",
 ]
 filterwarnings = [
     # "tag:..." / dotted column names can never be Python identifiers.

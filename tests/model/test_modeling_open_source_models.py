@@ -25,6 +25,12 @@ from weightslab.components import model_comparison as mc
 from weightslab.components import model_representation as mr
 from weightslab.models.monkey_patcher import monkey_patch_modules
 
+try:  # own CI job (test-modeling): these sweeps alone outlast the main test job
+    import pytest
+    pytestmark = pytest.mark.modeling_sweep
+except ImportError:  # unittest runs need no marker
+    pass
+
 HAS = {name: importlib.util.find_spec(name) is not None for name in ("timm", "diffusers")}
 
 

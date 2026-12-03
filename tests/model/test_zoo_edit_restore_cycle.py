@@ -30,6 +30,12 @@ from weightslab.backend.optimizer_interface import OptimizerInterface
 from weightslab.components import model_representation as mr
 from weightslab.components.checkpoint_manager import CheckpointManager
 
+try:  # own CI job (test-modeling): these sweeps alone outlast the main test job
+    import pytest
+    pytestmark = pytest.mark.modeling_sweep
+except ImportError:  # unittest runs need no marker
+    pass
+
 try:
     from weightslab.examples.utils.baseline_models.pytorch import models as zoo
 except Exception:  # pragma: no cover - example data, not a hard dependency
