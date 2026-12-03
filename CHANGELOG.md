@@ -1,1 +1,1 @@
-# Changelog - 2026-11-30 v3.0.0.dev3
+# Changelog - 2026-12-03 v3.0.0
