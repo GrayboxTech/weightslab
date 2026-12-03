@@ -328,13 +328,20 @@ class TestTransformersLayers(unittest.TestCase):
         self.assertEqual([tuple(t.shape) for t in NG._task_outputs(out)], [(1, 12, V)])
 
     def test_mixture_of_experts_edits_neuron_i_of_every_expert(self):
-        model, editor = self._editor("mixtral")
-        experts = model.model.layers[0].mlp.experts
-        n = experts.down_proj.shape[-1]
-        editor.prune(experts, [0, 1, 2, 3])     # torch._grouped_mm wants 16-byte strides
-        self.assertEqual(experts.down_proj.shape[-1], n - 4)
-        self.assertEqual(experts.down_proj.shape[0], 4)            # the experts stay
-        model(th.randint(3, V, (1, 12)))
+        # Both of transformers' paths: torch's grouped matmul, and its own
+        # grouped_mm_fallback op (what runs where torch's cannot, e.g. CI).
+        from unittest import mock
+        moe = importlib.import_module("transformers.integrations.moe")
+        for path, fused in (("torch grouped_mm", True), ("transformers fallback", False)):
+            with self.subTest(path=path), mock.patch.object(
+                    moe, "_can_use_grouped_mm", (lambda *a, **k: False) if not fused else moe._can_use_grouped_mm):
+                model, editor = self._editor("mixtral")
+                experts = model.model.layers[0].mlp.experts
+                n = experts.down_proj.shape[-1]
+                editor.prune(experts, [0, 1, 2, 3])     # torch._grouped_mm wants 16-byte strides
+                self.assertEqual(experts.down_proj.shape[-1], n - 4)
+                self.assertEqual(experts.down_proj.shape[0], 4)            # the experts stay
+                model(th.randint(3, V, (1, 12)))
 
     def test_reset_uses_the_models_own_init(self):
         for name, expected in (("gemma", 0.0), ("llama", 1.0)):

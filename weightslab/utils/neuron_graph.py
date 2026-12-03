@@ -1293,7 +1293,9 @@ def _r_addmm(g, name, args, kwargs, out):
     g._set(o, g._elementwise(o.shape, [tmp, base], name))
 
 
-@_rule("_grouped_mm", "grouped_mm", "_grouped_mm_fallback")
+# transformers runs torch.ops.transformers.grouped_mm_fallback where
+# torch._grouped_mm cannot (e.g. Linux CPU builds): same (input, weight, offs).
+@_rule("_grouped_mm", "grouped_mm", "_grouped_mm_fallback", "grouped_mm_fallback")
 def _r_grouped_mm(g, name, args, kwargs, out):
     """Mixture-of-experts matmul (transformers' experts, torch._grouped_mm):
     ``input (S, in) @ weight (E, in, out)``, the rows of *input* sorted by
