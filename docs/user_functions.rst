@@ -300,7 +300,9 @@ Weights Studio (the web UI, opened in your browser) and a headless CLI server.
 - ``serving_bore`` *(bool, default ``False``)*, expose the gRPC backend through
   a zero-signup `bore <https://github.com/ekzhang/bore>`_ tunnel, so a Weights
   Studio on another machine can reach it (e.g. training in Colab). Returns the
-  public ``host:port`` endpoint to pass to ``weightslab tunnel``.
+  public ``host:port`` endpoint to pass to ``weightslab tunnel``. It relies on
+  the free public ``bore.pub`` relay, which has outages; a VPN is the
+  recommended way to reach a Colab backend (see :ref:`studio-vpn`).
 - ``bore_port`` *(int, optional)*, port to expose with ``serving_bore``;
   defaults to the gRPC port.
 - ``allow_unconfigured`` *(bool, default ``True``)*, serving before any
@@ -310,8 +312,9 @@ Weights Studio (the web UI, opened in your browser) and a headless CLI server.
 - ``serving_ui`` *(bool, default ``True``)*, serve Weights Studio from this
   process, so no separate ``weightslab start`` is needed. The UI comes up with
   the backend and stops when the process exits; TLS follows the backend's.
-  Skipped when ``serving_grpc`` is off, in Google Colab (use ``serving_bore``
-  and ``weightslab start`` + ``weightslab tunnel`` on your machine), when a
+  Skipped when ``serving_grpc`` is off, in Google Colab (run
+  ``weightslab start --backend-host <address>`` on your machine over a VPN, see
+  :ref:`studio-vpn`, or use ``serving_bore``), when a
   ``weightslab start`` already serves this backend's port (that UI is used),
   when the process was launched from Weights Studio, or when
   ``WEIGHTSLAB_SERVE_UI=0`` is set.

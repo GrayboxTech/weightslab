@@ -80,6 +80,10 @@ from tqdm import tqdm
 # Get global logger
 logger = logging.getLogger(__name__)
 
+# The docs page on reaching a remote (e.g. Colab) backend from a local Weights
+# Studio over a VPN; quoted by serve() when it runs in Colab.
+_VPN_GUIDE_URL = "https://grayboxtech.github.io/weightslab/latest/weights_studio_ui/more/remote_vpn.html"
+
 
 def _resolve_configured_root_log_dir(configured):
     """Resolve the experiment ``root_log_dir`` for a serving config.
@@ -1785,8 +1789,9 @@ def serve(serving_cli: bool = True, serving_grpc: bool = True,
         serving_cli: Start the interactive CLI server (headless unless
             ``spawn_cli_client`` is set; attach with ``weightslab cli``).
         serving_grpc: Start the gRPC server. In a notebook/Colab, if this is on
-            but ``serving_bore`` is off, a warning suggests ``serving_bore=True``
-            (the UI runs on your own machine and needs a tunnel to reach here).
+            but ``serving_bore`` is off, a message explains how to reach it from
+            your own machine: a VPN (recommended, see the "Remote backend over a
+            VPN" docs page) or ``serving_bore=True``.
             Also embeds a real Jupyter kernel (sharing this process's live
             objects) for the studio notebook panel and any external Jupyter
             client to attach to, unless this process is already itself a
@@ -1823,8 +1828,9 @@ def serve(serving_cli: bool = True, serving_grpc: bool = True,
             gRPC backend, so no separate ``weightslab start`` is needed. The UI
             comes up with the backend and stops when this process exits.
             Skipped when ``serving_grpc`` is off, in Google Colab (the browser
-            is on another machine: use ``serving_bore=True`` and
-            ``weightslab start`` + ``weightslab tunnel`` locally), when a
+            is on another machine: reach this backend over a VPN with
+            ``weightslab start --backend-host <address>`` locally, or use
+            ``serving_bore=True`` + ``weightslab tunnel``), when a
             ``weightslab start`` already serves this backend, when this process
             was launched from Weights Studio, or when the environment sets
             ``WEIGHTSLAB_SERVE_UI=0``. TLS follows the backend's.
@@ -1945,14 +1951,17 @@ def serve(serving_cli: bool = True, serving_grpc: bool = True,
             )
 
     # On a REMOTE host (Colab) the local Weights Studio cannot reach this backend
-    # directly, so nudge for a tunnel. A LOCAL notebook serving as the backend
-    # (mode C) is reachable at localhost, so it needs no tunnel and no warning.
+    # directly, so point at the ways in: a VPN (recommended) or a tunnel. A
+    # LOCAL notebook serving as the backend (mode C) is reachable at
+    # localhost, so it needs neither and gets no message.
     if serving_grpc and not serving_bore and _running_in_colab():
-        logger.warning(
-            "Running in Colab with serving_grpc=True but serving_bore=False. "
-            "Weights Studio runs on your OWN machine and cannot reach this "
-            "backend directly. Pass serving_bore=True to open a tunnel and sync "
-            "with the UI: wl.serve(serving_grpc=True, serving_bore=True)."
+        logger.info(
+            "Running in Colab: Weights Studio runs on your OWN machine. Reach "
+            "this backend over a VPN (recommended): join Colab to your Tailscale "
+            "network (the example notebooks' 'Connect your machine over "
+            "Tailscale' cell) and run `weightslab start --backend-host "
+            "<Colab's Tailscale address>` locally. Guide: " + _VPN_GUIDE_URL + ". "
+            "Or open a public tunnel with wl.serve(serving_grpc=True, serving_bore=True)."
         )
 
     # Weights Studio itself, from this process (weightslab/ui/embedded.py), so
@@ -1983,8 +1992,8 @@ def serve(serving_cli: bool = True, serving_grpc: bool = True,
         except Exception as exc:  # noqa: BLE001 -- never break serving on the UI
             logger.warning(f"Could not start Weights Studio ({exc}); run `weightslab start`.")
     elif serving_ui and serving_grpc:
-        logger.info("Weights Studio is not started in Colab: run `weightslab start` "
-                    "on your own machine (see serving_bore).")
+        logger.info("Weights Studio is not started in Colab: run `weightslab start "
+                    "--backend-host <address>` on your own machine (see " + _VPN_GUIDE_URL + ").")
 
     bore_endpoint = None
     if serving_bore:

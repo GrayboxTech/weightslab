@@ -430,6 +430,7 @@ Authoritative reference: `weightslab/docs/configuration.rst`. High-signal ones:
 | `ENABLE_HYPERPARAMETERS_OPTIMIZATION` | `1` | `0` makes HP inputs read-only, stops HP poll. |
 | `ENABLE_AGENT` | `1` | `0` removes agent chat bar. |
 | `ENABLE_NOTEBOOK` | `1` | `0` removes the notebook (shared in-process kernel against the live experiment; persisted as `notebook.ipynb`; `>`-prefixed cells ask the agent for code). |
+| `ENABLE_MODELING` | `1` | `0` removes the Main / Modeling tabs and the Modeling tab (model graph, activations, layer edits). |
 | `ENABLE_TUTORIAL` | `1` | `0` removes the new-user tour (notice → YouTube popup → MNIST Colab; header Tour button). `TUTORIAL_VIDEO_URL` / `TUTORIAL_COLAB_URL` override the video / notebook. |
 
 `VITE_*` vars are build-time (need a frontend rebuild); `WS_*`/`BB_*`/`ENABLE_*`
@@ -472,6 +473,26 @@ intentionally exceed this? Set `WEIGHTSLAB_DISABLE_WATCHDOGS=1`.
 **Pause/resume broken, or train/test stats mixed up.** Train/eval step isn't
 wrapped in `guard_training_context`/`guard_testing_context` — see §3.5.
 
+**Modeling tab: "Connections are approximate" / prune & add greyed out.**
+The graph's edges come from one traced forward pass on a real sample (first
+sample of a loader, else `dummy_input`, else `input_shape`). The banner means no
+input could be built or the forward failed (message shown); for unusual batch
+layouts register `set_modeling_inputs_fn` (see §3). Prune / add (and per-neuron
+freeze) need `compute_dependencies=True`; freeze, reset and perturb work anyway.
+Prune / add missing on ONE layer: its neurons cannot change (the model output,
+an embedding's vocabulary, an op the neuron graph does not follow);
+`model.neuron_edit_blocker(layer_id)` gives the reason. "the model does not run
+after this prune": the forward hard-codes a size (`view(B, T, 4, 8)`,
+`split(self.n_embd)`) -- write `view(B, T, n_head, -1)` / `chunk(3)`.
+A conv/linear neuron's "dead" verdict is read at the ReLU it feeds (the
+inspector says which), since its own output is signed. An add / prune writes
+nothing at edit time: the architectures on both sides of the edit are saved
+when training resumes (the pre-edit one waits in memory, so restoring an older
+checkpoint before resuming still works). "Fired" is relative: a
+channel fires on a sample when its largest |value| exceeds 1e-6 x the layer's
+largest |value| on it (an untrained net whose whole signal sits at 1e-6 scale
+is not "dead"; exact zeros always are).
+
 **Large weights/images fail to transfer.** Raise `GRPC_MAX_MESSAGE_BYTES`.
 
 **Agent bar says unconfigured.** Backed by a local OpenCode server
@@ -495,6 +516,11 @@ around here.
 - `src.py` — public verbs (`watch_or_edit`, `serve`, `keep_serving`, `tag_samples`, `query_*`, decorators), re-exported from `__init__.py`.
 - `trainer/services/` — `experiment_service.py` (gRPC servicer) → `{model,data,agent}_service.py`; `data_image_utils.py` (preview/mask encoding).
 - `components/` — `global_monitoring.py` (locks, `guard_*`, pause), `checkpoint_manager.py`, `evaluation_controller.py`.
+  `model_representation.py` -- Modeling tab: traced graph, representation sessions, layer edits.
+  `model_comparison.py` -- Modeling tab: compare A vs B (pair: activation-map distance; group: per-neuron Cohen's d).
+  Transformers: residual adds as "+" nodes, attention maps per head, q/k/v head groups, token previews, per-neuron freeze on any layer (`FrozenRows`).
+  Neuron prune / add on any model: `weightslab/utils/neuron_graph.py` (`NeuronEditor`, built by `compute_dependencies=True`) -- couplings traced from one forward (residuals, concatenations, flatten, heads, groups, chunks, tied weights), edits verified by re-running the example and rolled back otherwise; model outputs stay fixed. Tests: `tests/model/test_neuron_graph.py`, `test_modeling_zoo.py`, `test_dependency_patterns.py`.
+  "Why do these fail?": `weightslab/components/failure_analysis.py` (`FAILURES`, RPCs Start/Get/AnswerFailureAnalysis) -- a guided session over failing samples (check, look-alikes, compare with a shuffled baseline, eval-only silencing test, explain, tags + gated repair), asking before each step unless automatic; the Studio shows it in the Agent Window's "Why fail?" tab. `PauseController.hold()` refuses resume while a repair trains the live weights. Per task (`components/failure_tasks.py`): classification (right / wrong), segmentation (image IoU), detection (box F1; boxes from torchvision dicts, `[x1, y1, x2, y2, class, conf]` rows or `set_failure_boxes_fn` / `model.wl_failure_boxes`), language models (next-token accuracy), else the `flag="loss"` per-sample loss ranked against train / val; force with `set_failure_task`, repair loss via `set_failure_loss_fn` / `model.wl_failure_loss`. Tests: `tests/model/test_failure_analysis.py` (a planted shortcut the analysis must find and repair) and `tests/model/test_failure_tasks.py` (scores per task; planted seg / det / LM sessions).
 - `data/` — `dataframe_manager.py`, `data_samples_with_ops.py`, `sample_stats.py`, H5 storage (`h5_dataframe_store.py`, `h5_array_store.py`, `array_proxy.py`).
 - `backend/` — `ledgers.py` (`GLOBAL_LEDGER`), `logger.py`, `audit_logger.py`, `cli.py`.
 - `projection/parametric_umap.py` — live 3-D projection (§3.6b): feature hook, UMAP encoder, coordinate write-back, checkpoint pairing; `projection/custom.py` — user projections (`save_projection_coords`); served by `trainer/services/projection_service.py` (`GetProjection`).

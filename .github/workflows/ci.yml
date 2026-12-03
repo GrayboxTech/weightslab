@@ -333,7 +333,35 @@ jobs:
           # test hitting the per-test timeout instead of being deselected burns
           # 10 minutes AND leaves the job stuck at the same progress % across
           # unrelated pushes, which read as a hang.
-          python -m pytest ./tests -v --timeout=1200 -m "not scale"
+          python -m pytest ./tests -v --timeout=1200 -m "not scale and not modeling_sweep"
+
+  # The Modeling sweeps (every baseline-zoo model, Hugging Face transformers,
+  # diffusers: trace, prune / add, restore, train again) take ~15 min on their
+  # own, so they run beside `test` instead of inside its 15-minute cap.
+  test-modeling:
+    if: ${{ needs.gate.outputs.run_ci == 'true' }}
+    runs-on: ubuntu-latest
+    needs: [ gate, install ]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install '.[utest]' --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m pip install pytest-timeout
+
+      - name: Run unit tests - Modeling sweeps
+        run: |
+          export WEIGHTSLAB_LOG_LEVEL="DEBUG"
+          python -m pytest ./tests -v --timeout=1800 -m "modeling_sweep"
 
   # ── Agent smoke test on a pip-installed package ───────────────────────────
   # Proves the Option-2 promise end-to-end: install weightslab into a CLEAN
@@ -399,7 +427,7 @@ jobs:
     # Only publish to TestPyPI when pushing to main (not on PRs or other branch pushes).
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     name: Build & Publish Dev (TestPyPI)
-    needs: test
+    needs: [ test, test-modeling ]
     runs-on: ubuntu-latest
     permissions:
       contents: read

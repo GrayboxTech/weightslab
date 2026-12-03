@@ -155,6 +155,130 @@ Conventions that matter for correctness:
   supports both `hp.get("lr")` and `hp["lr"]` (subscript == `.get`), and stays
   live — reads reflect in-place updates and re-registration.
 
+- **Modeling tab (Weights Studio, v3).** Works on any wrapped model, no extra
+  call: the architecture graph is traced from one real forward pass (groups such
+  as encoder / bottleneck / decoder / head from the module tree, data-flow edges
+  from tensor provenance -- no torch.fx). "Model Representation" (grid or tag
+  right-click) runs the model on those samples in a background thread, under
+  the training lock, and keeps per-layer activation stats + previews.
+  Freeze / unfreeze / reset / perturb work on any layer; neuron-level prune /
+  add / freeze need `wl.watch_or_edit(model, flag="model",
+  compute_dependencies=True)`. A model whose batch is not `(inputs, ids,
+  labels, ...)` (or a dict of kwargs) tells it how to call the model with
+  `weightslab.components.model_representation.set_modeling_inputs_fn(fn)`.
+  A module shared by several parents (Ultralytics' one SiLU behind every
+  `Conv.act`) gets one node per caller (`model.6.cv1.act`); Ultralytics blocks
+  take backbone / neck / head roles from the model's `yaml`.
+  **Compare A vs B** (`model_comparison.py`, RPCs `StartModelComparison` /
+  `GetModelComparison` / `GetModelLayerComparison`): two tags / selections run
+  through the model; per layer a score -- pair mode (1 sample vs 1): normalized
+  squared distance of the two activation maps, 0..2; group mode: RMS of the
+  per-neuron Cohen's d -- plus per-neuron effects and "fires only on A / B".
+  Samples in both sides are left out of both; each side is capped (256, an
+  even seeded subset). Studio: grid / tag right-click → "Compare: Set as A",
+  then "Compare with A"; two selected samples → "Compare These 2 Samples".
+  **Transformers** (`MicroGPT`, `NanoGPT` in the baseline zoo; token-id inputs
+  are recognised by the model's `vocab_size`): a residual add of two branches
+  is its own small "+" node (kind `op`), so the residual stream is a chain,
+  not every layer wired to every earlier one; attention / MLP groups get
+  those roles; attention weights computed inside an attention module
+  (`softmax` over (B, heads, T, S), or `scaled_dot_product_attention`) are
+  previewed per head; q / k / v projection neurons are grouped by head
+  (`neuron_groups`) so a head can be selected and frozen / reset / perturbed;
+  the input shows as tokens (text through the model's `itos` or
+  `decode_tokens`). Single neurons can be frozen on ANY layer, without
+  `compute_dependencies` (their weights are put back before every forward).
+  **Hugging Face transformers** (`pip install weightslab[transformers]`;
+  `tests/model/test_hf_transformers_modeling.py`, 24 families: GPT-2,
+  GPT-NeoX, GPT-J, OPT, Falcon, Phi, Gemma, Llama, Mistral, Qwen2/3, Mixtral,
+  Mamba, BERT, DeBERTa-v2, T5, Whisper, ViT, Swin, ConvNeXt, ResNet, VideoMAE,
+  wav2vec2, CLIP). Raw `PreTrainedModel`s, no wrapper: `config` +
+  `dummy_inputs` give the example input; a dict batch is passed as kwargs;
+  the KV cache / hidden_states / attentions outputs are not "model outputs"
+  (only logits etc. stay fixed). Prune / add work on attention (a whole head;
+  a whole KV group under GQA -- `num_key_value_heads`, `split_size`,
+  `hidden_dim` ... follow the edit), MLP, embeddings, norms. Non-`nn.Linear`
+  layouts live in `weightslab/utils/layer_layouts.py`
+  (`register_layer_layout`): GPT-2 `Conv1D` (weight `(in, out)`), MoE experts
+  (3-D `gate_up_proj` / `down_proj`, experts axis fixed; `torch._grouped_mm`
+  needs 16-byte strides: edit 4 neurons at a time in float32). Reset uses the
+  model's own `_init_weights`. Tokens show as text through
+  `set_tokenizer(tok)` (`model_representation`) or `model.tokenizer`.
+  Known refusals (rolled back with the reason): Bloom heads (ALiBi), Phi3
+  fused qkv slices, Qwen3 q/k-norm `head_dim`, BART/VideoMAE fixed position
+  tables on the residual, wav2vec2 `GroupNorm(groups=channels)`, SegFormer.
+  **Other open-source families** (`tests/model/test_modeling_open_source_models.py`,
+  skipped when the library is missing): timm ViT / DeiT / Swin; torchvision
+  ViT; diffusers UNet2DModel / UNet2DConditionModel / DiT -- graph,
+  representation, details, compare, freeze / perturb / reset on every layer;
+  prune / add on every diffusers UNet / DiT layer but the output: a
+  `GroupNorm` channel goes in every group, diffusers' `to_q` / `to_k` /
+  `to_v` move together (`layer_layouts.register_tied_layers`), and module
+  width attributes (`channels`, `heads` ...) follow. A layer without
+  `reset_parameters` resets to ones (1-D scales) or N(0, 0.02).
+  **Baseline zoo** (`examples/utils/baseline_models/pytorch/models.py`):
+  `HFGPT2`, `HFLlama`, `HFQwen2`, `HFMixtral`, `HFBert`, `HFT5`, `HFViT`,
+  `DiffusersUNet2D`, `DiffusersDiT` (defined only when the library is
+  installed) go through every zoo sweep -- Modeling, edit / retrain /
+  restore, projection.
+  **Neuron prune / add on any model** (`weightslab/utils/neuron_graph.py`,
+  built by `compute_dependencies=True`): one forward on the example input
+  under a `TorchFunctionMode` says which index of which parameter / buffer goes
+  with which neuron -- the next layer's input columns (all `H*W` of a channel
+  after a flatten), batch norm statistics, both branches of a residual add, a
+  slice of a concatenation, the same position in every head / group / chunk
+  (`view(B, T, n_head, -1)`, grouped convs, `GroupNorm`, `chunk(3)` of a fused
+  q/k/v), tied weights (`lm_head` = `wte`). An edit removes / inserts those
+  indices everywhere, updates the modules' sizes (`out_features`, `groups`,
+  `normalized_shape`, `nn.Unflatten`'s size ...), then re-runs the example:
+  an error or a changed output shape rolls it back and the edit is refused
+  with the reason. Added neurons read nothing yet (their incoming columns are
+  zero), so an add keeps the function. Fixed (never edited): the model
+  outputs (classes, vocabulary, image channels -- "a model output"), the
+  vocabulary rows of an embedding, dimensions an unknown op touches. A forward
+  that hard-codes a size (`view(B, T, 4, 8)`) makes edits through it refuse:
+  derive sizes from the tensors. `ModelInterface.neuron_edit_blocker(id)`
+  says why a layer cannot change; the Modeling tab only offers prune / add
+  where they can. Freeze / reset still follow torch.fx's layer dependencies
+  when the model has them; a model torch.fx cannot trace (the GPTs) freezes /
+  resets per layer (frozen rows put back before every forward).
+  **"Why do these fail?"** (`weightslab/components/failure_analysis.py`,
+  RPCs Start/Get/AnswerFailureAnalysis; Studio: right-click a selection or a
+  tag, then the Agent Window's "Why fail?" tab): a guided analysis of failing
+  samples that asks before each step, or runs them all with **Automatic**.
+  Check (true -> predicted) -> look-alikes (same class, predicted right,
+  nearest in the model's own features, from train / val) -> compare
+  (per-layer Cohen's d; suspects must beat a shuffled-label baseline, on the
+  mean or the max) -> test (silence the suspects during an eval only,
+  replaced by their look-alike average; narrowed by halves) -> explain (top
+  samples; one category per failure: spurious feature / mislabeled / unlike
+  training / boundary) -> fix (tags `wopt_*`, and / or repair candidates
+  fine-tuned from the current weights -- control, replay, targeted layer,
+  reset neurons -- each checked by a gate: held-out failures fixed beyond the
+  control, accuracy kept, few flips, no class dropping; the model changes only
+  when the best one is accepted; training is held paused meanwhile). Caps and
+  time budgets (`DEFAULTS`, overridable via `options_json`) keep big models /
+  datasets bounded. What "failing" means is per task
+  (`weightslab/components/failure_tasks.py`): predicted wrong
+  (classification), the image's IoU (segmentation, wrong pixels drawn red),
+  the F1 of its boxes (detection, true / predicted boxes drawn), the share of
+  next tokens predicted right (language models; labels equal to the inputs
+  are shifted), else the per-sample loss registered with `flag="loss"`
+  ranked against train / val. Continuous scores ask where failing starts;
+  "fixed" / "worse" then need a change of at least `delta` (0.1). The task
+  comes from `set_failure_task(...)` / `model.wl_failure_task`, else
+  `task_type`, else the output and target shapes. Detection needs boxes per
+  image (torchvision dicts, `[x1, y1, x2, y2, class, conf]` rows, or
+  `set_failure_boxes_fn` / `model.wl_failure_boxes(output)`) and repairs
+  with your loss (`set_failure_loss_fn` / `model.wl_failure_loss`, or the
+  registered one); `set_failure_targets_fn` reads unusual batches (e.g. an
+  Ultralytics batch dict). These `set_failure_*` hooks all import from
+  `weightslab.components.failure_analysis`. A repair that fails the gate is never applied
+  automatically; by hand, the closest one can be applied anyway.
+  Code: `weightslab/weightslab/components/model_representation.py`; tests:
+  `tests/model/test_model_representation.py` (sweeps the whole baseline zoo)
+  and `test_model_representation_ultralytics.py` (YOLO11 detect + segment).
+
 Recording values (pick by what the value is *about*, not by convenience):
 
 | Value describes | Verb | Example |
@@ -226,6 +350,7 @@ ones when debugging:
 | `ENABLE_HYPERPARAMETERS_OPTIMIZATION` | `1` | `0`/`false` removes the Hyperparameters section, makes HP inputs read-only, and stops the HP poll. |
 | `ENABLE_AGENT` | `1` | `0`/`false` removes the agent chat bar + history panel and stops the agent health poll. |
 | `ENABLE_NOTEBOOK` | `1` | `0`/`false` removes the notebook button (left of the logo) + notebook window. The notebook runs Python in a shared in-process kernel against the live experiment (`df`, model, checkpoints), persisted as `notebook.ipynb` under `root_log_dir`; `>`-prefixed cells ask the agent to propose code. |
+| `ENABLE_MODELING` | `1` | `0`/`false` removes the Main / Modeling tab strip under the agent bar and the Modeling tab (architecture graph, per-layer weight/activation health, Model Representation runs, layer edits). |
 | `ENABLE_TUTORIAL` | `1` | `0`/`false` removes the new-user tour: the "New to WeightsLab?" notice (shown when no `wl_studio_seen` cookie and no saved Studio settings), its video popup ending on the MNIST Colab notebook, and the header **Tour** button. `TUTORIAL_VIDEO_URL` / `TUTORIAL_COLAB_URL` replace the video / notebook. |
 
 > **VITE_ vs WS_/BB_/ENABLE_:** `VITE_*` variables are baked at **build time**
@@ -301,6 +426,26 @@ forward path (pass `projection={"layer": "<named_modules() name>"}`);
 `skipped_nonfinite > 0` means the model's features went NaN. Training is never
 affected by any of these. Full page: `weightslab/docs/projection.rst`.
 
+**Modeling tab: "Connections are approximate" / prune & add greyed out.**
+The graph's edges come from one traced forward pass on a real sample (first
+sample of a loader, else `dummy_input`, else `input_shape`). The banner means no
+input could be built or the forward failed (message shown); for unusual batch
+layouts register `set_modeling_inputs_fn` (see §3). Prune / add (and per-neuron
+freeze) need `compute_dependencies=True`; freeze, reset and perturb work anyway.
+Prune / add missing on ONE layer: its neurons cannot change (the model output,
+an embedding's vocabulary, an op the neuron graph does not follow);
+`model.neuron_edit_blocker(layer_id)` gives the reason. "the model does not run
+after this prune": the forward hard-codes a size (`view(B, T, 4, 8)`,
+`split(self.n_embd)`) -- write `view(B, T, n_head, -1)` / `chunk(3)`.
+A conv/linear neuron's "dead" verdict is read at the ReLU it feeds (the
+inspector says which), since its own output is signed. An add / prune writes
+nothing at edit time: the architectures on both sides of the edit are saved
+when training resumes (the pre-edit one waits in memory, so restoring an older
+checkpoint before resuming still works). "Fired" is relative: a
+channel fires on a sample when its largest |value| exceeds 1e-6 x the layer's
+largest |value| on it (an untrained net whose whole signal sits at 1e-6 scale
+is not "dead"; exact zeros always are).
+
 **Large weights/images fail to transfer.** Raise `GRPC_MAX_MESSAGE_BYTES`.
 
 **uv: "No solution found … only torchmetrics==1.0.3 is available".** The
@@ -331,6 +476,8 @@ OpenRouter** initialized from the UI via `/init` (then `/model` to switch,
 - `trainer/services/` — `experiment_service.py` (gRPC servicer) delegating to
   `{model,data,agent}_service.py`; `data_image_utils.py` (preview/mask encoding).
 - `components/` — `global_monitoring.py` (locks, `guard_*` contexts, pause),
+  `model_representation.py` (Modeling tab: traced graph, representation sessions, layer edits),
+  `model_comparison.py` (Modeling tab: compare A vs B per layer / neuron),
   `checkpoint_manager.py`, `evaluation_controller.py`.
 - `data/` — `dataframe_manager.py`, `data_samples_with_ops.py`, `sample_stats.py`,
   H5 storage (`h5_dataframe_store.py`, `h5_array_store.py`, `array_proxy.py`).
@@ -344,6 +491,12 @@ OpenRouter** initialized from the UI via `/init` (then `/model` to switch,
 - `grid_data/` — grid + modal rendering (`GridCell.ts`, `DataImageService.ts`,
   `gridDataManager.ts`, `BboxRenderer.ts`, `SegmentationRenderer.ts`,
   `PointCloudViewer.ts`).
+- `modeling/` — the Modeling tab: `appTabs.ts` (Main / Modeling tabs under the agent bar),
+  `modelGraphLayout.ts` (pure layout, unit-tested), `modelingView.ts` (graph, inspector, edits),
+  `layerPopups.ts` (weights & neurons cards: resizable, click to inspect, drag carries the
+  cards below), `chartZoom.ts` / `activationZoom.ts` (neurons & weights / activation zooms),
+  `neuronGrid.ts` + `render.ts` (shared canvases and menus), `compare.ts` (compare A vs B:
+  picking A / B, scores, divergence profile, A | B | A - B maps).
 - `ui/` — `server.py` (pure-Python HTTP + gRPC-Web proxy), `static/` (bundled SPA),
   `utils/` (cert-generation scripts, sync-frontend helper).
 
