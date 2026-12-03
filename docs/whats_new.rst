@@ -19,6 +19,77 @@ list lives.
    time? Start at :doc:`quickstart`.
 
 .. card::
+   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.0
+   :class-card: wl-release-card
+
+   .. rst-class:: wl-release-date
+
+   December 3, 2026
+
+   .. rst-class:: wl-release-version
+
+   v3.0.0
+
+   - `PR #345 <https://github.com/GrayboxTech/weightslab/pull/345>`__
+
+     **Summary**
+
+     This brings v3.0.0 into ``main``. The Studio side is
+     GrayboxTech/weights_studio#172. **Merge that one first:** a release from ``main``
+     bundles the Studio UI of weights_studio's ``main``. The branch merges cleanly
+     into ``main``: 128 files, +23.2k / −0.6k. The last dev release, ``v3.0.0.dev9`` =
+     ``3.0.0.dev1348652637`` on TestPyPI, passed the release tests and the install
+     tests on Python 3.10–3.14 (pip and uv).
+
+     **What's new**
+
+     ### Modeling tab backend (#267: #329, #330, #331)
+
+     *Full description in the pull request.*
+
+   - `PR #340 <https://github.com/GrayboxTech/weightslab/pull/340>`__
+
+     …2.0.5 release.yml stopped refreshing docs/whats_new.rst: the update-whats-new
+     job that called whats-new.yml was dropped by a main -> dev merge before v2.0.4,
+     and whats-new.yml's own ``release`` trigger never fires for a release created
+     with GITHUB_TOKEN. whats-new.yml has never run, so the page stopped at v2.0.3.
+     sync-version-file now regenerates the page itself and commits it to main in the
+     same commit as weightslab/VERSION, then dispatches docs-pages.yml (the "[skip
+     ci]" push starts no docs build).
+
+     *Full description in the pull request.*
+
+   - `PR #336 <https://github.com/GrayboxTech/weightslab/pull/336>`__
+
+     **Summary**
+
+     - The docs' What's New page stopped at v2.0.3: releases no longer refreshed it.
+       **Why**
+     - ``release.yml`` used to call ``whats-new.yml`` from a trailing
+       ``update-whats-new`` job. A main → dev merge before v2.0.4 dropped that job.
+     - ``whats-new.yml``'s own ``release`` trigger never fires for our releases: they
+       are created with ``GITHUB_TOKEN``, and events caused by ``GITHUB_TOKEN`` start
+       no workflow.
+     - So ``whats-new.yml`` has never run, and v2.0.4 and v2.0.5 never reached the
+       page. **Fix**
+
+     *Full description in the pull request.*
+
+   - `PR #335 <https://github.com/GrayboxTech/weightslab/pull/335>`__
+
+     **Summary**
+
+     - ``dev`` was removed from both repositories after 2.0.5; ``main`` is the only
+       long-lived branch now. This removes every place weightslab's CI still relied on
+       it. **Release workflow**
+     - **UI bundled by a dev tag.** With no ``@branch`` and no same-named
+       weights_studio branch, a dev tag bundled weights_studio ``dev``, so its
+       TestPyPI build would fail cloning the UI. ``resolve_ui_ref.sh`` now defaults to
+       ``main``.
+
+     *Full description in the pull request.*
+
+.. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v2.0.5
    :class-card: wl-release-card
 
@@ -343,35 +414,6 @@ list lives.
 
      *Full description in the pull request.*
 
-.. card::
-   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v1.3.3
-   :class-card: wl-release-card
-
-   .. rst-class:: wl-release-date
-
-   July 10, 2026
-
-   .. rst-class:: wl-release-version
-
-   v1.3.3
-
-   - `PR #250 <https://github.com/GrayboxTech/weightslab/pull/250>`__
-
-     **v1.3.3 Release**
-
-     **Features & Improvements**
-
-     - **Collab Integration**: Bundled examples with Google Collab support, tunnel
-       serving function, and documentation links
-     - **UI Enhancements**: Fix grid size button, add restart action in dev mode,
-       Firefox input arrows fix
-     - **Sorting**: Default decreasing order (high loss values prioritized),
-       configurable sort
-     - **CLI Upgrades**: Match latest features—hyperparameter modification, experiment
-       status check, data tagging/discard, agent queries
-
-     *Full description in the pull request.*
-
 
 ----
 
@@ -380,4 +422,4 @@ list lives.
 .. This page is generated. CI (.github/workflows/release.yml) refreshes it
 .. after every stable release; to refresh it by hand:
 ..     python docs/_scripts/update_whats_new.py
-.. Last generated: 2026-11-24
+.. Last generated: 2026-12-03
