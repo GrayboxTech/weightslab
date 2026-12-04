@@ -19,6 +19,33 @@ list lives.
    time? Start at :doc:`quickstart`.
 
 .. card::
+   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.1
+   :class-card: wl-release-card
+
+   .. rst-class:: wl-release-date
+
+   December 4, 2026
+
+   .. rst-class:: wl-release-version
+
+   v3.0.1
+
+   - `PR #346 <https://github.com/GrayboxTech/weightslab/pull/346>`__
+
+     Fixes found while running every use case of the PyPI 3.0.0 package (cls, seg,
+     det, 2D/3D LiDAR det, LLM pretrain + SFT). All of them work; these are what a pip
+     user meets on the way.
+
+     **Fixes**
+
+     **Machine paths in shipped examples.** ``root_log_dir`` in ``wl-classification``,
+     ``wl-segmentation``, ``wl-3d-lidar-detection`` and ``wl-fashion-mnist-signals``
+     pointed at a developer's folders. It is now empty, so each example uses its
+     temp-directory fallback (a comment says how to keep runs).
+
+     *Full description in the pull request.*
+
+.. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.0
    :class-card: wl-release-card
 
@@ -30,64 +57,103 @@ list lives.
 
    v3.0.0
 
-   - `PR #345 <https://github.com/GrayboxTech/weightslab/pull/345>`__
+   Welcome to **WeightsLab v3.0.0**. This release makes the model itself something you
+   can inspect and edit while it trains: a new **Modeling** tab, neuron-level edits on
+   any PyTorch model (Hugging Face transformers and diffusers included), and a guided
+   **"Why do these fail?"** analysis that can propose a repair.
+   `` …
+   pip install -U weightslab # or: uv pip install -U weightslab --torch-backend=auto
+   pip install -U "weightslab[transformers]" # with Hugging Face transformers support
+   `` …
 
-     **Summary**
+   **Highlights**
 
-     This brings v3.0.0 into ``main``. The Studio side is
-     GrayboxTech/weights_studio#172. **Merge that one first:** a release from ``main``
-     bundles the Studio UI of weights_studio's ``main``. The branch merges cleanly
-     into ``main``: 128 files, +23.2k / −0.6k. The last dev release, ``v3.0.0.dev9`` =
-     ``3.0.0.dev1348652637`` on TestPyPI, passed the release tests and the install
-     tests on Python 3.10–3.14 (pip and uv).
 
-     **What's new**
+   **🧠 Modeling tab (beta)**
 
-     ### Modeling tab backend (#267: #329, #330, #331)
+   - **Architecture graph** traced from one real forward pass (no torch.fx), with
+     encoder / bottleneck / decoder / head groups and residual ``+`` nodes.
 
-     *Full description in the pull request.*
+   - **Model Representation:** run selected samples or a tag through the model. You
+     get per-layer activation stats, activation maps, silent neurons and attention
+     maps per head.
 
-   - `PR #340 <https://github.com/GrayboxTech/weightslab/pull/340>`__
+   - **Training overview:** one live card per weighted layer, plus weights and neurons
+     cards. They refresh while training runs.
 
-     …2.0.5 release.yml stopped refreshing docs/whats_new.rst: the update-whats-new
-     job that called whats-new.yml was dropped by a main -> dev merge before v2.0.4,
-     and whats-new.yml's own ``release`` trigger never fires for a release created
-     with GITHUB_TOKEN. whats-new.yml has never run, so the page stopped at v2.0.3.
-     sync-version-file now regenerates the page itself and commits it to main in the
-     same commit as weightslab/VERSION, then dispatches docs-pages.yml (the "[skip
-     ci]" push starts no docs build).
+   - **Layer edits on any layer:** freeze, unfreeze, reset and perturb, plus
+     per-neuron freeze.
 
-     *Full description in the pull request.*
+   - **Neuron prune / add on any model** (``compute_dependencies=True``): an edit
+     follows every index of a neuron through the model, including residuals, heads,
+     concatenations and tied weights. If the model no longer runs afterwards, the edit
+     is rolled back.
 
-   - `PR #336 <https://github.com/GrayboxTech/weightslab/pull/336>`__
+   - **Compare A vs B:** two samples or two groups, with a per-layer divergence
+     profile, A | B | A − B maps, and the neurons that fire only on A or only on B.
 
-     **Summary**
+   - Every model edit starts a new, noted run. Restoring a checkpoint gives the old
+     run back its own architecture and weights.
 
-     - The docs' What's New page stopped at v2.0.3: releases no longer refreshed it.
-       **Why**
-     - ``release.yml`` used to call ``whats-new.yml`` from a trailing
-       ``update-whats-new`` job. A main → dev merge before v2.0.4 dropped that job.
-     - ``whats-new.yml``'s own ``release`` trigger never fires for our releases: they
-       are created with ``GITHUB_TOKEN``, and events caused by ``GITHUB_TOKEN`` start
-       no workflow.
-     - So ``whats-new.yml`` has never run, and v2.0.4 and v2.0.5 never reached the
-       page. **Fix**
 
-     *Full description in the pull request.*
+   **🤗 Hugging Face transformers & diffusers**
 
-   - `PR #335 <https://github.com/GrayboxTech/weightslab/pull/335>`__
+   - Raw ``PreTrainedModel``s work as they are. 24 families are tested, including
+     GPT-2, Llama, Qwen, Mistral, Mixtral (MoE), Gemma, Phi, BERT, T5, Whisper, ViT,
+     Swin and CLIP.
 
-     **Summary**
+   - **Prune / add** works on whole attention heads and KV groups (GQA), MLP neurons,
+     embeddings, norms, GPT-2 ``Conv1D`` and MoE experts. ``set_tokenizer`` shows
+     tokens as text.
 
-     - ``dev`` was removed from both repositories after 2.0.5; ``main`` is the only
-       long-lived branch now. This removes every place weightslab's CI still relied on
-       it. **Release workflow**
-     - **UI bundled by a dev tag.** With no ``@branch`` and no same-named
-       weights_studio branch, a dev tag bundled weights_studio ``dev``, so its
-       TestPyPI build would fail cloning the UI. ``resolve_ui_ref.sh`` now defaults to
-       ``main``.
+   - **diffusers UNet / DiT:** GroupNorm groups, tied ``to_q`` / ``to_k`` / ``to_v``
+     and width attributes all follow an edit.
 
-     *Full description in the pull request.*
+   - New ``transformers`` extra, and new HF / diffusers models in the baseline zoo.
+
+
+   **🔍 Why do these fail?**
+
+   - Right-click a selection or a tag, then open the Agent Window's **Why fail?** tab.
+     The analysis runs check → look-alikes → compare → test → explain → fix.
+
+   - It works for classification, segmentation, detection, language models, or any
+     per-sample loss.
+
+   - Repair candidates are fine-tuned from the current weights. One is applied only if
+     it passes a gate: it must fix held-out failures, keep accuracy and flip few
+     samples.
+
+
+   **📊 Data & Studio**
+
+   - **Language models:** targets and predictions are shown as text, not masks.
+
+   - **Paired prediction diagnostics** and a controlled model-editing example (#311).
+
+   - **Main / Modeling tabs** under the agent bar; boards can move between tabs.
+
+   - **List and grid:** text samples are shown as text, columns are resizable, and
+     filled or borders-only GT / Pred overlays apply to 2D, BEV and 3D boxes.
+
+   - **Colab → local Studio** over Tailscale (VPN), and a tiny Shakespeare example
+     with the three LLM training steps (pre-training, SFT, RL).
+
+
+   **🛠 Fixes**
+
+   - The sample modal's **GT / Pred / 3D** buttons were missing; they show again.
+
+   - Detection boxes follow the filled / borders-only style in 2D, BEV and 3D, and
+     class 0 is enabled by default on detection datasets.
+
+   - Restoring a checkpoint after a structural edit gives the old run back its own
+     weights.
+
+   - MoE experts are editable on builds without ``torch._grouped_mm`` (transformers'
+     ``grouped_mm_fallback``). Main PR: `#345
+     <https://github.com/GrayboxTech/weightslab/pull/345>`__ · Studio side:
+     `weights_studio#172 <https://github.com/GrayboxTech/weights_studio/pull/172>`__
 
 .. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v2.0.5
@@ -382,38 +448,6 @@ list lives.
 
      *Full description in the pull request.*
 
-.. card::
-   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v1.4.0
-   :class-card: wl-release-card
-
-   .. rst-class:: wl-release-date
-
-   July 24, 2026
-
-   .. rst-class:: wl-release-version
-
-   v1.4.0
-
-   - `PR #266 <https://github.com/GrayboxTech/weightslab/pull/266>`__
-
-     > Re-opened from #265 with the Ultralytics example notebooks excluded (kept on
-     ``dev`` only, not ready for this release).
-
-     **WeightsLab v1.4.0, Release Notes**
-
-     **🚀 Highlights**
-
-     - **Collab compatibility improvements**
-     - PyTorch notebooks support
-     - UL notebooks integrations
-     - Dependency fixes (notably around ``numpy > 2`` and ``protobuf``)
-     - **Docker dependency cleanup**
-     - Removed Docker-related dependencies/repositories
-     - Updated UI Docker bridge (including rename)
-     - Updated README and docs accordingly
-
-     *Full description in the pull request.*
-
 
 ----
 
@@ -422,4 +456,4 @@ list lives.
 .. This page is generated. CI (.github/workflows/release.yml) refreshes it
 .. after every stable release; to refresh it by hand:
 ..     python docs/_scripts/update_whats_new.py
-.. Last generated: 2026-12-03
+.. Last generated: 2026-12-04
