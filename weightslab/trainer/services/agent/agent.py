@@ -769,7 +769,9 @@ class DataManipulationAgent:
         # can say "none found" instead of naming the last candidate it tried.
         self._config_source_path = "(no agent config file found)"
         for path in config_paths:
-            if not path.exists(): continue
+            # is_file, not exists: AGENT_CONFIG_PATH defaults to a directory
+            # (the package root), which open() refuses with "Permission denied".
+            if not path.is_file(): continue
             try:
                 with open(path, 'r') as f:
                     cfg = yaml.safe_load(f)

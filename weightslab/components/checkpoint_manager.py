@@ -3048,7 +3048,12 @@ class CheckpointManager:
         # sibling root it came from. Everything below is read from that root.
         located = self._locate_experiment(exp_hash)
         if located is None:
-            logger.error(f"Experiment hash {exp_hash} not found in manifest")
+            if exp_hash == getattr(self, 'current_exp_hash', None):
+                # A new run's start-up auto-load asks for its own hash before
+                # anything was saved under it: nothing to resume, not an error.
+                logger.debug(f"No checkpoint saved yet for experiment {exp_hash}; nothing to load")
+            else:
+                logger.error(f"Experiment hash {exp_hash} not found in manifest")
             return result
         checkpoints_dir, manifest = located
         models_base = checkpoints_dir / "models"
