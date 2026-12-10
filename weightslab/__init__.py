@@ -113,12 +113,19 @@ log_to_file = os.getenv('WEIGHTSLAB_LOG_TO_FILE', 'true').lower() == 'true'
 
 _IS_MAIN_PROCESS = is_main_process()
 
-setup_logging(log_level, log_to_file=(log_to_file and _IS_MAIN_PROCESS))
+# `weightslab mcp` speaks JSON-RPC on stdout, and this module runs before the
+# CLI's main(): send the console log to stderr and skip the banner for it.
+import sys as _sys
+_MCP_STDIO = (os.path.basename(_sys.argv[0] or "").startswith("weightslab")
+              and _sys.argv[1:2] == ["mcp"])
+
+setup_logging(log_level, log_to_file=(log_to_file and _IS_MAIN_PROCESS),
+              console_stream=_sys.stderr if _MCP_STDIO else None)
 
 logger = logging.getLogger(__name__)
 if _IS_MAIN_PROCESS:
     logger.info(f"WeightsLab package initialized - Log level: {log_level}, Log to file: {log_to_file}")
-    if os.getenv('WEIGHTSLAB_SUPPRESS_BANNER', '0') != '1':
+    if os.getenv('WEIGHTSLAB_SUPPRESS_BANNER', '0') != '1' and not _MCP_STDIO:
         logger.info(_BANNER)
 
 # Auto-install the OpenCode agent binary on first import, in the background and
