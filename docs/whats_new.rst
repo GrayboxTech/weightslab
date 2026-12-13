@@ -19,6 +19,31 @@ list lives.
    time? Start at :doc:`quickstart`.
 
 .. card::
+   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.2
+   :class-card: wl-release-card
+
+   .. rst-class:: wl-release-date
+
+   December 13, 2026
+
+   .. rst-class:: wl-release-version
+
+   v3.0.2
+
+   - `PR #349 <https://github.com/GrayboxTech/weightslab/pull/349>`__
+
+     **What**
+
+     - Backend/docs twin of **GrayboxTech/weights_studio#173**. That PR fixes two
+       problems with the Projection board's **Overview** (follow the Data board):
+     - **With a filter narrowing the view:** Overview drew only the page of the subset
+       on screen. It now draws the whole filtered subset.
+     - **In list view:** it drew the hidden tile grid's few cells (e.g. 6 points for
+       17 rows). It now draws the list's rows.
+
+     *Full description in the pull request.*
+
+.. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.1
    :class-card: wl-release-card
 
@@ -30,20 +55,32 @@ list lives.
 
    v3.0.1
 
-   - `PR #346 <https://github.com/GrayboxTech/weightslab/pull/346>`__
+   Welcome to **WeightsLab v3.0.1**, a patch release on top of v3.0.0. Every use case
+   (classification, segmentation, detection, 2D / 3D LiDAR detection, LLM pre-training
+   and SFT) was run from the PyPI 3.0.0 package; this release fixes what a new user
+   met on the way.
+   `` …
+   pip install -U weightslab # or: uv pip install -U weightslab --torch-backend=auto
+   `` …
 
-     Fixes found while running every use case of the PyPI 3.0.0 package (cls, seg,
-     det, 2D/3D LiDAR det, LLM pretrain + SFT). All of them work; these are what a pip
-     user meets on the way.
+   **🛠 Fixes**
 
-     **Fixes**
+   - **Examples run on any machine:** the classification, segmentation, 3D LiDAR and
+     fashion-mnist-signals configs no longer carry a developer's ``root_log_dir``;
+     empty means a new temp directory (set a path to keep runs). The segmentation
+     notebook reads its optional local dataset from ``WL_BDD_DATA_ROOT``, else
+     downloads it as before.
 
-     **Machine paths in shipped examples.** ``root_log_dir`` in ``wl-classification``,
-     ``wl-segmentation``, ``wl-3d-lidar-detection`` and ``wl-fashion-mnist-signals``
-     pointed at a developer's folders. It is now empty, so each example uses its
-     temp-directory fallback (a comment says how to keep runs).
+   - **No more ERROR on a first run:** "Experiment hash … not found in manifest" was
+     logged when a new run looked for its own, not yet saved, checkpoints. It is now a
+     debug message; a truly unknown hash (e.g. a restore with a wrong id) still logs
+     an error.
 
-     *Full description in the pull request.*
+   - **Agent config:** the agent no longer tries to open a directory as its config
+     file ("Permission denied" warning at start-up).
+
+   - New release-hygiene tests keep machine paths out of the shipped examples. Main
+     PR: `#346 <https://github.com/GrayboxTech/weightslab/pull/346>`__
 
 .. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.0
@@ -422,32 +459,6 @@ list lives.
        generate code to analyze ongoing experiment from the UI
      - Report generation with agent from code, CLI, or UI
 
-.. card::
-   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v1.4.2
-   :class-card: wl-release-card
-
-   .. rst-class:: wl-release-date
-
-   August 4, 2026
-
-   .. rst-class:: wl-release-version
-
-   v1.4.2
-
-   - `PR #283 <https://github.com/GrayboxTech/weightslab/pull/283>`__
-
-     **Summary**
-
-     - Wraps the "Install from TestPyPI/PyPI (wait until indexed)" + "Verify package
-       import" steps in both ``test-install-from-pip-dev-release`` and
-       ``test-install-from-pip-main`` in a single retried unit
-       (``nick-fields/retry@v3``, ``max_attempts: 3``, ``retry_on: any``).
-     - Guards against transient failures unrelated to the package itself: the registry
-       hasn't finished indexing a fresh upload yet, or a one-off network blip during
-       install/import.
-
-     *Full description in the pull request.*
-
 
 ----
 
@@ -456,4 +467,4 @@ list lives.
 .. This page is generated. CI (.github/workflows/release.yml) refreshes it
 .. after every stable release; to refresh it by hand:
 ..     python docs/_scripts/update_whats_new.py
-.. Last generated: 2026-12-04
+.. Last generated: 2026-12-13
