@@ -5781,7 +5781,8 @@ class DataService:
         exception the other way: the cloud is exactly the samples the grid is
         rendering, served whole, whether or not the data view is also filtered
         -- what is on screen is the truth, and a subset's page is a subset of
-        that subset.
+        that subset. (Weights Studio sends no ids while a filter narrows the
+        view, so its Overview gets that whole subset, not the page of it.)
 
         All the slicing/decimation lives in projection_service; this is the RPC
         shell around it. The index it answers from is built and refreshed by

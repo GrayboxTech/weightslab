@@ -446,9 +446,20 @@ collapse the cloud to the points just selected, leaving nothing to select from
 next. **Clear** drops the selection and the highlight.
 
 **Overview** decides whether the cloud follows the Data board's *other*
-filters (a query you or the agent applied). Off by default: the cloud shows the
-whole dataset, which is what lets you see where a filtered subset sits in the
-representation. Switch it on to draw only the Data board's current view.
+filters (a query you or the agent applied, or a column filter). Off by default:
+the cloud shows the whole dataset, which is what lets you see where a filtered
+subset sits in the representation. Switch it on to draw only the Data board's
+current view:
+
+- **a filter narrows the view** (the *subset* ribbon shows fewer samples than
+  the dataset): the cloud is the **whole filtered subset**, every page of it,
+  not just the rows on screen. Paging through the subset does not change it.
+- **no filter** (or a sort only, which reorders without narrowing): the cloud
+  is the **page on screen**: the grid's cells, or the list's rows in list view.
+  It follows as you page or scroll.
+
+**Reset view** on the Data board clears the filter, and the cloud goes back to
+following the page.
 
 The other way round, right-click a sample in the grid and choose **Highlight in
 Projection** to find it in the cloud. Right-clicking inside the cloud itself is
@@ -515,7 +526,8 @@ first open of a large projection builds that index once (a few seconds at 10M
 samples).
 
 With **Overview** following a grid page, the cloud is exactly that page, drawn
-whole: no budget and no frustum.
+whole: no budget and no frustum. Following a filtered subset, the cloud is
+drawn like the whole dataset (budget and frustum) over that subset only.
 
 The status line says plainly when the view is decimated (the ``of ... in
 view`` part), so a level-of-detail subsample never reads as all the data there
