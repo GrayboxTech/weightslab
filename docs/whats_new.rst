@@ -30,18 +30,29 @@ list lives.
 
    v3.0.2
 
-   - `PR #349 <https://github.com/GrayboxTech/weightslab/pull/349>`__
+   Welcome to **WeightsLab v3.0.2**, a patch release on top of v3.0.1 for the
+   Projection board's **Overview** (follow the Data board).
+   `` …
+   pip install -U weightslab # or: uv pip install -U weightslab --torch-backend=auto
+   `` …
 
-     **What**
+   **🛠 Fixes**
 
-     - Backend/docs twin of **GrayboxTech/weights_studio#173**. That PR fixes two
-       problems with the Projection board's **Overview** (follow the Data board):
-     - **With a filter narrowing the view:** Overview drew only the page of the subset
-       on screen. It now draws the whole filtered subset.
-     - **In list view:** it drew the hidden tile grid's few cells (e.g. 6 points for
-       17 rows). It now draws the list's rows.
+   - **Overview follows a filtered subset whole:** with a filter narrowing the Data
+     board (a column filter, a query, or the agent), Overview now draws every sample
+     of the subset, not only the page of it on screen. With no filter, or a sort only,
+     it still follows the page as you scroll; **Reset view** brings it back to the
+     page.
 
-     *Full description in the pull request.*
+   - **Overview in list view:** it drew the few cells the hidden tile grid had laid
+     out instead of the list's rows (e.g. 6 points for a 17-row batch). It now draws
+     exactly the rows the list shows.
+
+   - New backend tests pin the contract the Studio relies on (``follow_view`` with no
+     sample ids on a filtered view returns the whole subset), and the Studio docs now
+     say what Overview draws in each case. Main PR: `#349
+     <https://github.com/GrayboxTech/weightslab/pull/349>`__, with the Weights Studio
+     fix (#173) bundled in the package.
 
 .. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.1
