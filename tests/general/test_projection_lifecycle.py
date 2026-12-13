@@ -1084,6 +1084,33 @@ class TestGetProjectionGridRestriction(unittest.TestCase):
         self.assertFalse(resp.success)
         self.assertIn("None of the 2 samples", resp.message)
 
+    # The Studio's Overview follows a narrowing filter WHOLE: it sends
+    # follow_view with no ids, and the cloud must be every sample of the
+    # filtered view -- not the page on screen, and not the whole dataset.
+    def _ask_subset(self, follow):
+        import contextlib
+        from types import SimpleNamespace
+        from weightslab.trainer.services.data_service import DataService
+        subset = self.frame.iloc[100:220]                 # what a filter left in view
+        service = SimpleNamespace(
+            _all_datasets_df=subset, _is_filtered=True,
+            _watched_lock=lambda name: contextlib.nullcontext(),
+            _fastUpdateInternals=lambda: True, _slowUpdateInternals=lambda: None,
+            _pull_into_all_data_view_df=lambda: self.frame)
+        request = pb2.ProjectionRequest(follow_view=follow, max_points=10_000)
+        return DataService.GetProjection(service, request, None), subset
+
+    def test_following_a_filtered_view_with_no_ids_serves_the_whole_subset(self):
+        resp, subset = self._ask_subset(follow=True)
+        self.assertTrue(resp.success, resp.message)
+        expected = sorted(int(i) for i in subset.index.get_level_values("sample_id"))
+        self.assertEqual(sorted(map(int, resp.sample_ids)), expected)
+
+    def test_not_following_a_filtered_view_serves_the_whole_dataset(self):
+        resp, _ = self._ask_subset(follow=False)
+        self.assertTrue(resp.success, resp.message)
+        self.assertEqual(len(resp.sample_ids), len(self.frame))
+
 
 # ---------------------------------------------------------------------------
 # Your own projections follow the checkpoint they were computed at
