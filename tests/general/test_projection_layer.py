@@ -306,6 +306,35 @@ class TestTheBoardIsToldTheLayer(_Isolated):
         self.assertEqual(known_prefixes(), {"umap", "tsne", "pca"})
         self.assertEqual(prefix_info("pca"), {"layer": "feat"})
 
+    def _run_from(self, live_root, stale_root, read_only=False):
+        """A run restored from a checkpoint saved elsewhere: the hyperparameter
+        still names the old folder, the checkpoint manager the live one."""
+        from types import SimpleNamespace
+        from unittest import mock
+        cm = SimpleNamespace(root_log_dir=live_root, read_only=read_only)
+        return mock.patch.multiple(
+            "weightslab.backend.ledgers",
+            get_checkpoint_manager=lambda *a, **k: cm,
+            get_hyperparams=lambda *a, **k: {"root_log_dir": stale_root})
+
+    def test_a_copied_run_registers_in_the_folder_it_runs_from(self):
+        live = os.path.join(self.root, "copy")
+        stale = os.path.join(self.root, "original")
+        with self._run_from(live, stale):
+            register_prefix("umap_blocks0", layer="blocks.0")
+            self.assertTrue(os.path.exists(os.path.join(live, "projection", REGISTRY_FILE)))
+            self.assertFalse(os.path.exists(os.path.join(stale, "projection")))
+            clear_registry()                 # a restart: only the file is left
+            self.assertEqual(prefix_info("umap_blocks0"), {"layer": "blocks.0"})
+
+    def test_a_read_only_viewer_keeps_the_hyperparameter_root(self):
+        live = os.path.join(self.root, "experiments")
+        stale = os.path.join(self.root, "original")
+        with self._run_from(live, stale, read_only=True):
+            register_prefix("pca")
+        self.assertTrue(os.path.exists(os.path.join(stale, "projection", REGISTRY_FILE)))
+        self.assertFalse(os.path.exists(os.path.join(live, "projection")))
+
     def test_an_older_reader_still_finds_every_prefix(self):
         """Older versions build the set with ``for n in json.load(...)``; on
         the new object that iterates the keys."""
