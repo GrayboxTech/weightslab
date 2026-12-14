@@ -416,6 +416,59 @@ class TestGRPCWeightsStudioSDKState(_TimeoutMixin, unittest.TestCase):
         self.assertTrue(response.success)
         self.assertEqual(list(response.split_names), ["test"])
 
+    def test_grpc_restore_all_discarded_reaches_samples_outside_the_view(self):
+        """Restore-all works on the ledger, not the view: a discarded sample the
+        current filter hides comes back too."""
+        data_service, df_manager = self._make_real_data_service()
+        servicer = self._make_servicer_with_real_data_service(data_service)
+        discard = pb2.DataEditsRequest(
+            stat_name=SampleStatsEx.DISCARDED.value, bool_value=True, type=pb2.EDIT_OVERRIDE,
+            samples_ids=["1", "2"], sample_origins=["test", "test"])
+        self.assertTrue(servicer.EditDataSample(discard, _MockContext()).success)
+        # loss = [0.2, 0.8, 0.5]: the view keeps 2 and 3, so 1 is out of sight.
+        servicer.ApplyDataQuery(pb2.DataQueryRequest(query="loss > 0.4", is_natural_language=False),
+                                _MockContext())
+
+        response = servicer.EditDataSample(
+            pb2.DataEditsRequest(stat_name="__restore_all_discarded__"), _MockContext())
+
+        self.assertTrue(response.success, response.message)
+        self.assertIn("Restored 2", response.message)
+        flags = df_manager.df[SampleStatsEx.DISCARDED.value]
+        self.assertFalse(any(bool(v) for v in flags))
+
+    def test_grpc_restore_all_discarded_with_a_categorical_origin(self):
+        """The ledger stores `origin` as a category: a split with no discarded
+        sample must not come back as an empty group and fail the whole call."""
+        data_service, df_manager = self._make_real_data_service()
+        servicer = self._make_servicer_with_real_data_service(data_service)
+        discard = pb2.DataEditsRequest(
+            stat_name=SampleStatsEx.DISCARDED.value, bool_value=True, type=pb2.EDIT_OVERRIDE,
+            samples_ids=["3"], sample_origins=["test"])
+        self.assertTrue(servicer.EditDataSample(discard, _MockContext()).success)
+        original = df_manager.get_combined_df
+
+        def categorical():
+            df = original()
+            df[SampleStatsEx.ORIGIN.value] = pd.Categorical(
+                df[SampleStatsEx.ORIGIN.value], categories=["test", "train", "val"])
+            return df
+        df_manager.get_combined_df = categorical
+
+        response = servicer.EditDataSample(
+            pb2.DataEditsRequest(stat_name="__restore_all_discarded__"), _MockContext())
+
+        self.assertTrue(response.success, response.message)
+        self.assertIn("Restored 1", response.message)
+
+    def test_grpc_restore_all_discarded_with_nothing_discarded(self):
+        data_service, _ = self._make_real_data_service()
+        servicer = self._make_servicer_with_real_data_service(data_service)
+        response = servicer.EditDataSample(
+            pb2.DataEditsRequest(stat_name="__restore_all_discarded__"), _MockContext())
+        self.assertTrue(response.success)
+        self.assertEqual(response.message, "No discarded samples.")
+
     def test_grpc_apply_data_query_direct_filter_reduces_view(self):
         """A direct (non-NL) filter query must shrink the working view to matching rows."""
         data_service, _ = self._make_real_data_service()
