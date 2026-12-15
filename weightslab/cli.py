@@ -1214,6 +1214,7 @@ def _build_parser() -> argparse.ArgumentParser:
         weightslab tunnel [ENDPOINT] [--listen-port N] [--listen-host H] [--remote-port N]
         weightslab export --format {cvat,label_studio,v7} [OUTPUT] [--origin O]
                           [--predictions] [--tag TAG ...] [--host H] [--port N]
+        weightslab mcp
         weightslab agent init [--provision-only]
     """
     parser = argparse.ArgumentParser(
@@ -1222,7 +1223,7 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    sub = parser.add_subparsers(dest="command", metavar="{se,start,cli,tunnel,export,agent,help}")
+    sub = parser.add_subparsers(dest="command", metavar="{se,start,cli,tunnel,export,agent,mcp,help}")
 
     # weightslab se [--force-certs] [--force-ubuntu] [certs_dir]
     se_parser = sub.add_parser("se", help="Set up the secure environment (TLS certs + gRPC auth token)")
@@ -1327,6 +1328,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Only download/verify the OpenCode binary; skip the interactive "
              "sign-in (for headless/CI environments).")
 
+    # weightslab mcp -- started by an MCP client (Claude Code, Cursor...), not by hand
+    sub.add_parser(
+        "mcp", help="Serve the running experiment to MCP clients (Claude Code...) over stdio, read-only")
+
     sub.add_parser("help", help="Show this help message")
 
     return parser
@@ -1362,6 +1367,9 @@ def main():
     elif args.command == "example":
         # Alias for `start example` — tolerate the swapped subcommand order.
         example_start(args)
+    elif args.command == "mcp":
+        from weightslab.mcp_server import run_stdio
+        run_stdio()
     elif args.command == "agent":
         if getattr(args, "agent_action", None) == "init":
             agent_init(args)

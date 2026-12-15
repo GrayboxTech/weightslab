@@ -204,9 +204,13 @@ def _print_log_location():
     flush_logs()
     if _LOG_FILE_PATH and os.path.exists(_LOG_FILE_PATH):
         try:
+            # Same stream as the console log: stderr under `weightslab mcp`,
+            # whose stdout must carry MCP messages only.
+            on_stderr = getattr(_CONSOLE_HANDLER, "stream", None) is sys.stderr
+            stream = sys.stderr if on_stderr else sys.stdout
             builtins.print(
                 f"\n{'='*60}\nWeightsLab session log saved to:\n{_LOG_FILE_PATH}\n{'='*60}",
-                flush=True)
+                file=stream, flush=True)
         except Exception:
             pass
 
@@ -312,7 +316,7 @@ def ensure_logging_intact() -> bool:
     return repaired
 
 
-def setup_logging(level, log_to_file=True, file_level=None):
+def setup_logging(level, log_to_file=True, file_level=None, console_stream=None):
     """
     Configures the logging system.
 
@@ -331,6 +335,9 @@ def setup_logging(level, log_to_file=True, file_level=None):
         log_to_file (bool): If True, logs are written to a file (default: True).
         file_level (str|int|None): Minimum level written to the file. Defaults to
             ``WEIGHTSLAB_LOG_FILE_LEVEL``, else NOTSET (no restriction).
+        console_stream: Where terminal records go (default: ``sys.stdout``).
+            ``weightslab mcp`` passes ``sys.stderr``: its stdout carries MCP
+            messages only.
     """
     global _TMP_DIR_PATH, _LOG_FILE_PATH, _FILE_HANDLER, _CONSOLE_HANDLER
     global _CONSOLE_LEVEL, _FILE_LEVEL, _EXIT_HOOK_REGISTERED
@@ -357,7 +364,7 @@ def setup_logging(level, log_to_file=True, file_level=None):
     formatter = logging.Formatter(FORMAT, datefmt=DATE_FORMAT)
 
     # Console handler
-    console_handler = logging.StreamHandler(stream=sys.stdout)
+    console_handler = logging.StreamHandler(stream=console_stream or sys.stdout)
     console_handler.setLevel(_CONSOLE_LEVEL)
     console_handler.setFormatter(formatter)
     console_handler.addFilter(_DropProgressMirror())

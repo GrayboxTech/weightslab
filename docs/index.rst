@@ -139,6 +139,7 @@ Weightslab is a Python SDK to inspect, monitor, and edit training behavior for c
    prediction_comparison
    checkpointing
    agent
+   mcp
    export
 
 
