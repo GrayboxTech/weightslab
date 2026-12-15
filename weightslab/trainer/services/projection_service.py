@@ -802,6 +802,12 @@ class ProjectionIndex:
     def __init__(self, *, frame, prefix, columns, rows, xyz, lo, hi, cells,
                  color_column, group_column, fingerprint, build_seconds):
         self.frame = frame
+        # The row labels *rows* were counted against. The data board filters
+        # and sorts the view IN PLACE (drop/sort_values(inplace=True)): the frame
+        # object stays the same, its rows do not, and positions taken before
+        # then point at other samples -- or past the end ("cannot do a
+        # non-empty take from an empty axes"). See is_current().
+        self.frame_index = frame.index
         self.prefix = prefix
         self.columns = columns
         self.dims = len(columns)
@@ -818,6 +824,26 @@ class ProjectionIndex:
     @property
     def n(self) -> int:
         return len(self.rows)
+
+    def is_current(self) -> bool:
+        """Whether *frame* still has the rows this index was built from.
+
+        False once the view was filtered or re-sorted in place: an index read
+        then would draw the old view's samples (the cloud did not follow a
+        filter) or fail outright. Cheap when nothing changed (same Index
+        object); an equal-but-new Index (a no-op drop) is compared once.
+        """
+        current = getattr(self.frame, "index", None)
+        if current is self.frame_index:
+            return True
+        try:
+            same = (current is not None and len(current) == len(self.frame_index)
+                    and bool(current.equals(self.frame_index)))
+        except Exception:
+            same = False
+        if same:
+            self.frame_index = current
+        return same
 
     def ensure_cells(self) -> None:
         """Build the cell grid if it was deferred (see :meth:`build`)."""
@@ -885,7 +911,8 @@ class ProjectionIndex:
             tuple(float(np.nansum(v, dtype=np.float64)) for v in raw),
         )
         rows = group_column = None
-        if (previous is not None and previous.frame is frame and previous.prefix == prefix
+        if (previous is not None and previous.frame is frame and previous.is_current()
+                and previous.prefix == prefix
                 and previous.columns == columns and previous.color_column == color_column):
             if previous.fingerprint == fingerprint:
                 return previous, None
@@ -1076,9 +1103,16 @@ class ProjectionIndex:
         selection) flags the returned points that belong to it."""
         budget = int(request.max_points) or default_max_points()
         budget = max(1, min(budget, HARD_MAX_POINTS))
+        frame = self.frame
+        if not self.is_current():
+            # Lost a race with an in-place filter/sort between the cache's
+            # check and this read: say so rather than read rows that moved.
+            # The next request rebuilds.
+            return pb2.ProjectionResponse(
+                success=False, message="the data view changed; the projection is being rebuilt",
+                available_prefixes=available_prefixes(frame))
         positions, in_view = self.select(ViewRegion.from_request(request, self.dims), budget)
         rows = self.rows[positions]
-        frame = self.frame
         ids = np.asarray(_sample_ids_at(frame, rows))
 
         response = pb2.ProjectionResponse(
@@ -1181,21 +1215,27 @@ class _Selection:
     that same frame, flagging that frame's drawn points, combining it with the
     next loop -- and the ids carry it to any other frame."""
 
-    __slots__ = ("ids", "frame", "rows", "_index")
+    __slots__ = ("ids", "frame", "rows", "_index", "_frame_index")
 
     def __init__(self, ids: np.ndarray, frame, rows: np.ndarray):
         self.ids, self.frame, self.rows = ids, frame, rows
         self._index = None
+        # Rows hold only while the frame keeps these row labels: the data board
+        # filters and sorts it in place (see ProjectionIndex.frame_index).
+        self._frame_index = getattr(frame, "index", None)
+
+    def _same_rows(self, frame) -> bool:
+        return frame is self.frame and getattr(frame, "index", None) is self._frame_index
 
     def rows_in(self, frame, lookup: SampleIdLookup) -> np.ndarray:
         """Sorted rows of *frame* holding the selection."""
-        if frame is self.frame:
+        if self._same_rows(frame):
             return self.rows
         return lookup.rows(frame, self.ids) if len(self.ids) else np.zeros(0, dtype=np.int64)
 
     def flags(self, frame, rows: np.ndarray, ids: np.ndarray) -> np.ndarray:
         """Per point (given by its row of *frame* and its id): selected?"""
-        if frame is self.frame:
+        if self._same_rows(frame):
             return np.isin(rows, self.rows)
         if self._index is None:
             self._index = pd.Index(self.ids)
@@ -1302,6 +1342,10 @@ class ProjectionCache:
         # A filtered view the index was not built from is a different set of
         # samples: answering from it would show the wrong cloud, so rebuild.
         if entry is not None and kind == "view" and entry.index.frame is not view():
+            entry = None
+        # The same frame, filtered or sorted in place since the index was built
+        # (how the data board applies a query): its row positions are stale.
+        if entry is not None and not entry.index.is_current():
             entry = None
         if entry is None:
             frame, pulled = self._source(kind, sources)
