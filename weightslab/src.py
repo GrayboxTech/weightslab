@@ -1933,6 +1933,14 @@ def serve(serving_cli: bool = True, serving_grpc: bool = True,
         except Exception as _exc:  # noqa: BLE001
             logger.debug("Could not record the backend gRPC port: %s", _exc)
 
+        # Ctrl+C on Windows: a plain KeyboardInterrupt, not the Intel Fortran
+        # runtime's "forrtl: error (200)" abort (weightslab/utils/interrupts.py).
+        try:
+            from weightslab.utils.interrupts import install_console_interrupt_handler
+            install_console_interrupt_handler()
+        except Exception as _exc:  # noqa: BLE001
+            logger.debug("Could not install the Ctrl+C handler: %s", _exc)
+
         grpc_serve(**kwargs)
 
     if embed_kernel_decision:

@@ -806,6 +806,11 @@ def grpc_serve(
                 logger.info("[gRPC] Port %d bound successfully.", bound_port)
                 server.start()
                 logger.info("[gRPC] Server started and listening on %s", bind_addr)
+                # At exit, stop accepting calls before the worker pool is shut
+                # down, or gRPC's _serve thread raises "cannot schedule new
+                # futures after shutdown" on the next Studio poll.
+                from weightslab.utils.interrupts import stop_grpc_server_before_executors
+                stop_grpc_server_before_executors(server)
 
                 # Wait for restart signal from watchdog
                 while not server_manager.should_restart():

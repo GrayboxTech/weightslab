@@ -323,6 +323,35 @@ _EMBED_STATE = {"started": False, "connection_file": None, "kernel_thread_id": N
 _ACTIVE_BINDING = {"data_service": None, "root_log_dir": None}
 
 
+def _guard_shell_atexit(app) -> None:
+    """Keep a second Ctrl+C at exit from printing a traceback out of IPython.
+
+    The kernel's shell registers ``InteractiveShell.atexit_operations`` with
+    ``atexit`` when it is created (inside ``app.initialize()``). It ends in
+    ``gc.collect()``, which can take a moment on a training process; a Ctrl+C
+    pressed again while the script exits lands there and prints
+    "Exception ignored in atexit callback ... KeyboardInterrupt". Swap it for a
+    guarded copy, registered at the same point of the exit order (still before
+    _shutdown_embedded_kernel, registered next, so still run after it).
+    """
+    shell = getattr(app, "shell", None)
+    operations = getattr(shell, "atexit_operations", None)
+    if operations is None:
+        return
+
+    def _guarded_atexit_operations() -> None:
+        try:
+            operations()
+        except BaseException:  # noqa: BLE001 -- exiting: an interrupt here is noise
+            pass
+
+    try:
+        atexit.unregister(operations)
+        atexit.register(_guarded_atexit_operations)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _shutdown_embedded_kernel(timeout: float = 5.0) -> None:
     """Stop the embedded kernel's event loop and wait for its thread to finish.
 
@@ -622,6 +651,7 @@ def _run_embedded_kernel(connection_file: Path) -> None:
     app.init_signal = lambda: None
     try:
         app.initialize([])
+        _guard_shell_atexit(app)
         # After initialize(), which registers ipykernel's own atexit hooks, so
         # this one runs before them (atexit is LIFO). See
         # _shutdown_embedded_kernel() for why the order decides between a clean
