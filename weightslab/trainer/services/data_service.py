@@ -6783,6 +6783,9 @@ class DataService:
                         message=f"Failed to discard by tag: {str(e)}",
                     )
 
+        if request.stat_name == "__restore_all_discarded__":
+            return self._restore_all_discarded()
+
         if not request.stat_name or not request.stat_name.startswith(SampleStatsEx.TAG.value) and request.stat_name not in [SampleStatsEx.DISCARDED.value]:
             return pb2.DataEditsResponse(
                 success=False,
@@ -6946,6 +6949,61 @@ class DataService:
                     success=False,
                     message=f"Failed to edit samples: {str(e)}",
                 )
+
+    def _restore_all_discarded(self):
+        """Bring every discarded sample back into training, in every split.
+
+        Reads the whole ledger, not the data view: a filtered view would only
+        restore the discarded samples it happens to show. Per-instance rows
+        (detection, segmentation) share their sample's flag, so ids are
+        deduplicated per origin before the upsert.
+        """
+        discarded_col = SampleStatsEx.DISCARDED.value
+        origin_col = SampleStatsEx.ORIGIN.value
+        with self._watched_lock("_lock[EditDataSample/__restore_all_discarded__]"):
+            try:
+                if self._df_manager is None:
+                    return pb2.DataEditsResponse(success=False, message="No dataframe available.")
+                df = safe_reset_index(self._df_manager.get_combined_df())
+                if df.empty or discarded_col not in df.columns or origin_col not in df.columns:
+                    return pb2.DataEditsResponse(success=True, message="No discarded samples.")
+                flags = df[discarded_col]
+                if flags.dtype == object:
+                    flags = flags.map(lambda v: str(v).strip().lower() in ("1", "1.0", "true"))
+                discarded = df[flags.fillna(False).astype(bool)]
+                if "sample_id" not in discarded.columns:
+                    discarded = discarded.assign(sample_id=discarded.index)
+                discarded = discarded.drop_duplicates(subset=[origin_col, "sample_id"])
+                if discarded.empty:
+                    return pb2.DataEditsResponse(success=True, message="No discarded samples.")
+
+                sample_ids, origins = [], []
+                # observed=True: `origin` is categorical in the ledger, and
+                # unused categories would come back as empty groups.
+                for origin, origin_df in discarded.groupby(origin_col, sort=False, observed=True):
+                    ids = origin_df["sample_id"].astype(str).tolist()
+                    if not ids:
+                        continue
+                    rows = [{"sample_id": sid, origin_col: origin, discarded_col: False} for sid in ids]
+                    self._df_manager.upsert_df(
+                        pd.DataFrame(rows).set_index("sample_id"), origin=origin, force_flush=True)
+                    sample_ids.extend(ids)
+                    origins.extend([str(origin)] * len(ids))
+
+                self._slowUpdateInternals(force=True)
+                self._last_internals_update_time = time.time()
+                self._log_audit(
+                    "sample_restore",
+                    "success",
+                    {"samples_affected": len(sample_ids), "sample_ids": sample_ids,
+                     "origins": origins, "scope": "all_discarded"},
+                )
+                return pb2.DataEditsResponse(
+                    success=True, message=f"Restored {len(sample_ids)} discarded samples.")
+            except Exception as e:
+                logger.error(f"[EditDataSample] restore_all_discarded failed: {e}", exc_info=True)
+                return pb2.DataEditsResponse(
+                    success=False, message=f"Failed to restore discarded samples: {str(e)}")
 
     def GetDataSplits(self, request, context):
         """

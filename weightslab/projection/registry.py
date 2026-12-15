@@ -41,6 +41,28 @@ _INFO: dict = {}
 _FILE_CACHE: dict = {}
 
 
+def _live_root():
+    """The folder the running experiment writes to: its checkpoint manager's.
+
+    Preferred over the ``root_log_dir`` hyperparameter, which a checkpoint
+    restore overwrites with the folder the run was saved from. A run copied or
+    moved elsewhere then pointed every projection write at the OLD folder --
+    refused outright from the Studio notebook, whose writes are confined to the
+    live root -- so a prefix fitted there was only known in memory and gone
+    from the board's picker after a restart. A read-only viewer's manager is
+    skipped: it never writes into the experiments it shows.
+    """
+    try:
+        from weightslab.backend.ledgers import get_checkpoint_manager
+        cm = get_checkpoint_manager()
+        if getattr(cm, "read_only", False) is True:
+            return None
+        root = getattr(cm, "root_log_dir", None)
+        return str(root) if root else None
+    except Exception:
+        return None
+
+
 def projection_dir(root_log_dir=None):
     """``<root_log_dir>/projection``, or ``None`` when no root can be resolved.
 
@@ -48,6 +70,8 @@ def projection_dir(root_log_dir=None):
     "" rather than None, and testing ``is None`` there skipped the env fallback.
     """
     root = root_log_dir
+    if not root:
+        root = _live_root()
     if not root:
         try:
             from weightslab.backend.ledgers import get_hyperparams

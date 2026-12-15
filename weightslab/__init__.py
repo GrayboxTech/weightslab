@@ -12,6 +12,11 @@ import logging
 import threading
 import importlib
 
+# Before anything can load the Intel Fortran runtime (MKL builds of numpy /
+# scipy / torch): without this, Ctrl+C aborts the process with "forrtl: error
+# (200)" before Python's exit hooks run. See weightslab/utils/interrupts.py.
+os.environ.setdefault("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1")
+
 # Only lightweight, torch-free helpers are imported eagerly (needed by the
 # package-init side effects below). The banner and logging utilities pull in no
 # heavy scientific stack.
