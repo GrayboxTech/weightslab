@@ -1340,6 +1340,56 @@ class TestProjectionCache(unittest.TestCase):
         self.assertTrue(resp.success, resp.message)
         self.assertEqual(sorted(map(int, resp.sample_ids)), list(range(100, 160)))
 
+    def _batch_filter_in_place(self, frame, keep_ids):
+        """What the data board does with a query (e.g. a plot's "Highlight Step
+        Batch"): drop the other rows IN PLACE -- same frame object, fewer rows."""
+        ids = frame.index.get_level_values("sample_id")
+        frame.drop(index=frame.index[~ids.isin(keep_ids)], inplace=True)
+
+    def test_following_a_view_filtered_in_place_draws_the_filtered_samples(self):
+        frame = self._frame()
+        filtered = [False]
+        cache = ps.ProjectionCache()
+        kwargs = dict(view=lambda: frame, is_filtered=lambda: filtered[0])
+        cache.serve(pb2.ProjectionRequest(follow_view=True), **kwargs)
+        batch = [str(i) for i in range(500, 564)]          # a 64-sample step batch
+        self._batch_filter_in_place(frame, batch)
+        filtered[0] = True
+        resp = cache.serve(pb2.ProjectionRequest(follow_view=True), **kwargs)
+        self.assertTrue(resp.success, resp.message)
+        self.assertEqual(sorted(resp.sample_ids, key=int), batch)
+        # A second batch, the view already narrowed (the same frame again).
+        batch2 = [str(i) for i in range(500, 520)]
+        self._batch_filter_in_place(frame, batch2)
+        resp = cache.serve(pb2.ProjectionRequest(follow_view=True), **kwargs)
+        self.assertEqual(sorted(resp.sample_ids, key=int), batch2)
+
+    def test_a_whole_cloud_index_survives_the_view_being_emptied_in_place(self):
+        """The reported crash: the whole-dataset index was built on the view
+        frame, then a filter dropped its rows in place -- "cannot do a non-empty
+        take from an empty axes"."""
+        frame = self._frame()
+        full = frame.copy()
+        filtered = [False]
+        cache = ps.ProjectionCache()
+        kwargs = dict(view=lambda: frame, is_filtered=lambda: filtered[0],
+                      pull_full=lambda: full)
+        cache.serve(pb2.ProjectionRequest(), **kwargs)
+        self._batch_filter_in_place(frame, [])               # nothing left in the view
+        filtered[0] = True
+        resp = cache.serve(pb2.ProjectionRequest(), **kwargs)
+        self.assertTrue(resp.success, resp.message)
+        self.assertEqual(resp.total_available, 3000)
+
+    def test_an_index_reads_nothing_once_its_frame_was_sorted_in_place(self):
+        frame = self._frame(50)
+        index, failure = ps.ProjectionIndex.build(frame)
+        self.assertIsNone(failure)
+        self.assertTrue(index.is_current())
+        frame.sort_values("signals//umap_x", inplace=True)
+        self.assertFalse(index.is_current())
+        self.assertFalse(index.respond(pb2.ProjectionRequest()).success)
+
     def test_a_filtered_view_does_not_pull_the_dataset_on_every_request(self):
         frame = self._frame()
         pulls = []
