@@ -19,6 +19,35 @@ list lives.
    time? Start at :doc:`quickstart`.
 
 .. card::
+   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.3
+   :class-card: wl-release-card
+
+   .. rst-class:: wl-release-date
+
+   December 15, 2026
+
+   .. rst-class:: wl-release-version
+
+   v3.0.3
+
+   - `PR #350 <https://github.com/GrayboxTech/weightslab/pull/350>`__
+
+     Backend twin of GrayboxTech/weights_studio#174 (UI v3.0.3).
+
+     **Changes**
+
+     - **1. ``__restore_all_discarded__`` edit**
+       (``trainer/services/data_service.py``)
+     - ``EditDataSample`` with ``stat_name="__restore_all_discarded__"`` sets
+       ``discarded=False`` on every discarded sample in the whole ledger, including
+       samples outside the current view. The per-sample ``discarded`` edit can only
+       reach the ids the UI has loaded.
+     - It handles a categorical ``origin`` column (``groupby(..., observed=True)``,
+       empty groups skipped).
+
+     *Full description in the pull request.*
+
+.. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.2
    :class-card: wl-release-card
 
@@ -449,27 +478,6 @@ list lives.
    - **Image generation workflows**, PyTorch‑based generation paths integrated with
      agent prompts.
 
-.. card::
-   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v1.5.0
-   :class-card: wl-release-card
-
-   .. rst-class:: wl-release-date
-
-   August 5, 2026
-
-   .. rst-class:: wl-release-version
-
-   v1.5.0
-
-   - `PR #285 <https://github.com/GrayboxTech/weightslab/pull/285>`__
-
-     - This PR introduces Google Collabs fixes and new integration:
-     - Google Collab fixes
-     - Jupyter Notebook Integration
-     - Live notebook on-training allowing user to query, analyze, and ask agent to
-       generate code to analyze ongoing experiment from the UI
-     - Report generation with agent from code, CLI, or UI
-
 
 ----
 
@@ -478,4 +486,4 @@ list lives.
 .. This page is generated. CI (.github/workflows/release.yml) refreshes it
 .. after every stable release; to refresh it by hand:
 ..     python docs/_scripts/update_whats_new.py
-.. Last generated: 2026-12-13
+.. Last generated: 2026-12-15
