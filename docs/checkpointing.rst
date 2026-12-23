@@ -60,6 +60,30 @@ same, so the model directory is reused and only a new data/weights
 checkpoint is written. The same applies to changing only hyperparameters or
 only the model.
 
+Runs that wrap only some of the three
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+You don't have to wrap hyperparameters, model **and** data. The segment of
+what you left out is ``00000000`` (without wrapped hyperparameters, HP is
+``92eee20f``, the hash of an empty config). These runs are saved, listed,
+loaded, resumed, merged and split like any other:
+
+- **What the run did not wrap is left alone** when you load it: a run without
+  hyperparameters keeps the live ones, a run without a model keeps the live
+  weights. The message says so, e.g. ``model left as is (this run wrapped
+  none)``.
+- **What your script does not wrap is not put into it.** Loading a run that has
+  a model from a script that wraps none restores the rest; resuming then starts
+  a new run, since that model is not what is being trained.
+- **A missing file is still an error.** If a component was wrapped but its file
+  is gone or damaged, the load fails, names the file, and changes nothing.
+- **Data only.** The run is saved in the ``root_log_dir`` of the wrapped data
+  the first time training resumes.
+- **Serving before wrapping.** Points logged before the model and the data are
+  wrapped (``wl.serve()`` first, the trainer builds them later) move to the
+  first run once it starts. In experiments made by earlier versions they still
+  show as a run ending in zeros; loading it loads the run it belongs to.
+
 Pending vs. immediate changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

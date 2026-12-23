@@ -37,7 +37,8 @@ from weightslab.backend.logger import LoggerQueue
 from weightslab.backend.cli import cli_serve
 from weightslab.backend import ledgers
 from weightslab.backend.ledgers import register_signal
-from weightslab.components.global_monitoring import pause_controller as pause_ctrl, get_active_origin
+from weightslab.components.global_monitoring import (
+    pause_controller as pause_ctrl, get_active_origin, guard_training_context as _training_guard)
 from weightslab.projection import (
     attach_projection as _attach_projection,
     detach_projection as _detach_projection,
@@ -142,6 +143,8 @@ def _resolve_configured_root_log_dir(configured):
 
 # Get global dataframe proxy (auto-updated when ledger registers real manager)
 DATAFRAME_M = None
+# Savers that already said no data is wrapped (see _no_data_wrapped)
+_WARNED_NO_DATA = set()
 # Global registry for custom signals
 _REGISTERED_SIGNALS = {}
 _REACTIVE_FIRED = {}   # signal_name -> step it last fired at (per-step dedup)
@@ -669,7 +672,25 @@ def _get_step(step: int | None = None) -> int:
             m.current_step = step # add current_step attribute to model for future tracking
             m.get_age = types.MethodType(_get_age, m) # To make a proper bound method so `self` is passed correctly, we use types.MethodType
 
+    elif step is None:
+        # No model wrapped and no `step=` given: use the count of guarded
+        # training steps (a point without a step can't be logged at all).
+        step = _training_guard.current_step_without_model()
+
     return step
+
+
+def _no_data_wrapped(caller: str) -> bool:
+    """True when no dataset is wrapped, so there is no sample row to write to
+    (said once per *caller*). An empty ledger Proxy equals None."""
+    if DATAFRAME_M != None:  # noqa: E711
+        return False
+    if caller not in _WARNED_NO_DATA:
+        _WARNED_NO_DATA.add(caller)
+        logger.warning(
+            f"{caller}: no data is wrapped, so its per-sample values are not stored (curves still are). "
+            "Wrap the dataset with wl.watch_or_edit(dataset, flag='data') to keep them.")
+    return True
 
 
 def _extract_scalar_from_tensor(batch_scalar: th.Tensor | np.ndarray, out: th.Tensor | np.ndarray = None, ids: th.Tensor = None) -> tuple[float | None, th.Tensor | np.ndarray | None]:
@@ -2776,14 +2797,15 @@ def save_signals(
     # _seen=False (internal) writes the values WITHOUT a step, which is what
     # bumps a sample's nb_seen/last_seen: projection coordinates describe where
     # a sample sits in a picture, not a step at which the model saw it.
-    DATAFRAME_M.enqueue_batch(
-        sample_ids=batch_ids_np,
-        preds_raw=preds_raw_np if preds_raw_np is not None else preds_raw,
-        preds=preds_np if preds_np is not None else preds,
-        targets=target_np if target_np is not None else targets,
-        losses=losses_data,
-        step=step if _seen else None
-    )
+    if not _no_data_wrapped("save_signals"):
+        DATAFRAME_M.enqueue_batch(
+            sample_ids=batch_ids_np,
+            preds_raw=preds_raw_np if preds_raw_np is not None else preds_raw,
+            preds=preds_np if preds_np is not None else preds,
+            targets=target_np if target_np is not None else targets,
+            losses=losses_data,
+            step=step if _seen else None
+        )
 
     # Live 3-D projection, for the usecases that never register a flag="loss"
     # criterion and write their per-sample values straight here (YOLO/Ultralytics
@@ -2999,13 +3021,14 @@ def save_instance_signals(
 
     # origin is intentionally NOT forwarded: instance rows (annotation_id >= 1) don't
     # carry an origin; the flush derives it from the sample row (annotation_id 0).
-    DATAFRAME_M.enqueue_instance_batch(
-        sample_ids=instance_sample_ids,
-        annotation_ids=instance_annotation_ids,
-        losses=losses_data,
-        step=step,
-        targets=targets,
-    )
+    if not _no_data_wrapped("save_instance_signals"):
+        DATAFRAME_M.enqueue_instance_batch(
+            sample_ids=instance_sample_ids,
+            annotation_ids=instance_annotation_ids,
+            losses=losses_data,
+            step=step,
+            targets=targets,
+        )
 
     # Mirror scalar instance signals into the per-instance logger history so they
     # are queryable via query_instance_history / query_per_instance.
@@ -3185,6 +3208,9 @@ def save_group_signals(
             return
     except Exception:
         pass
+
+    if _no_data_wrapped("save_group_signals"):
+        return
 
     # --- Group-discard filtering ---
     # If any member of a group is discarded, skip the group loss for that group.
@@ -3551,6 +3577,7 @@ def clear_all():
     # orphaned: the next registration creates a NEW proxy, and save_signals
     # kept writing to the dead one ("Proxy target not set"). Re-resolve lazily.
     DATAFRAME_M = None
+    _training_guard.steps_without_model = 0
     # The projection hooks the model the ledger just let go of; a later wrap
     # would re-attach anyway, but until then nothing should keep capturing its
     # forward passes, nor apply a parked checkpoint restore to the next model.
@@ -4076,6 +4103,8 @@ def run_pending_evaluation(
             _model = get_model()
         except Exception:
             _model = None
+    if _model == None:  # noqa: E711 -- an empty ledger Proxy: no model wrapped
+        _model = None
 
     # Resolve eval_fn from decorator registry → fall back to built-in default.
     _eval_fn = eval_fn if eval_fn is not None else _REGISTERED_EVAL_FN

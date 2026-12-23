@@ -22,6 +22,41 @@ from weightslab.data.sample_stats import SampleStatsEx
 
 logger = logging.getLogger(__name__)
 
+# The segment of a component that was never wrapped (``wl.watch_or_edit``): a
+# normal state of a partly wrapped run, not an error and not "not computed yet".
+UNWRAPPED_HASH = "00000000"
+
+# Hyperparameters WeightsLab (or the Studio's buttons) writes itself. A script
+# that wraps none still has these in the ledger's placeholder.
+MANAGED_CONFIG_KEYS = frozenset({
+    'is_training', 'pause_at_step', 'experiment_name', 'auditor_mode', 'auditorMode', 'evaluation_mode'})
+
+
+def config_is_unwrapped(config: Optional[Dict[str, Any]]) -> bool:
+    """True when *config* holds nothing the user set: no hyperparameters were wrapped."""
+    return not config or all(key in MANAGED_CONFIG_KEYS for key in config)
+
+
+def segment_is_unwrapped(component: str, segment: Optional[str]) -> bool:
+    """True when *segment* (8 characters of an experiment hash) says that its
+    *component* ('hp', 'model' or 'data') was not wrapped.
+
+    For hyperparameters that is also the hash of an empty config, which is what
+    a run without wrapped hyperparameters gets.
+    """
+    if not segment or segment == UNWRAPPED_HASH:
+        return True
+    return component == 'hp' and segment == _EMPTY_CONFIG_HASH
+
+
+def _plain_keys(value: Any) -> Any:
+    """*value* with every dict key turned into a string, so it can be sorted."""
+    if isinstance(value, dict):
+        return {str(k): _plain_keys(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_keys(v) for v in value]
+    return value
+
 
 class ExperimentHashGenerator:
     """Generates deterministic hashes for experiment tracking.
@@ -256,8 +291,16 @@ class ExperimentHashGenerator:
             config_str = json.dumps(config_cp, sort_keys=True, default=str)
             return hashlib.sha256(config_str.encode()).hexdigest()[:8]
         except Exception as e:
-            logger.warning(f"Failed to hash config: {e}")
-            return "00000000"
+            # E.g. keys of several types ({0: 'cat', 'other': 1}) can't be sorted.
+            # Never the unwrapped hash: these hyperparameters are wrapped, and
+            # training waits for their hash before it can start.
+            logger.debug(f"Hashing the config with its keys as text: {e}")
+            try:
+                config_str = json.dumps(_plain_keys(config_cp), sort_keys=True, default=str)
+            except Exception as e2:
+                logger.warning(f"Failed to hash config as JSON, using its text: {e2}")
+                config_str = str(config_cp)
+            return hashlib.sha256(config_str.encode()).hexdigest()[:8]
 
     def _hash_data_state(self, data_state: Dict[str, Any]) -> str:
         """Generate a hash from data state (UIDs, discard status, tags).
@@ -382,3 +425,7 @@ class ExperimentHashGenerator:
             changed.add('data')
 
         return changed
+
+
+# The hyperparameters segment of a run that wrapped none (see segment_is_unwrapped).
+_EMPTY_CONFIG_HASH = ExperimentHashGenerator()._hash_config({})
