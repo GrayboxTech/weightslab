@@ -328,11 +328,17 @@ def free_port(preferred: int = 0) -> int:
     same port, not get bounced onto a random one. A port another process is
     actively LISTENing on still fails the bind, which is the case that
     genuinely needs the fallback.
+
+    On Windows, SO_REUSEADDR also lets the bind succeed on a port in use when
+    its listener set the flag too, as Python's HTTP servers do. The exclusive
+    flag is what gives the behaviour described above there.
     """
     if preferred > 0:
         try:
             with socket.socket() as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR), 1)
                 sock.bind(("127.0.0.1", preferred))
                 return preferred
         except OSError:

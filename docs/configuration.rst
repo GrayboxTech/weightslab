@@ -897,6 +897,11 @@ server and the backend SDK agent share. These control where it lives.
        one. Takes precedence over everything else, and configures **both** the
        UI server and the SDK agent, set it once and the two converge on a
        single process.
+   * - ``OPENCODE_SERVER_PASSWORD``
+     - *(unset)*
+     - Password of the server at ``OPENCODE_URL``. OpenCode v2 always asks for
+       one: start ``opencode serve`` and WeightsLab with the same value. Not
+       needed for the server WeightsLab starts itself.
    * - ``WEIGHTSLAB_OPENCODE_HOST``
      - ``127.0.0.1``
      - Host the spawned agent server **binds** to. Loopback by default (the
@@ -924,8 +929,9 @@ server and the backend SDK agent share. These control where it lives.
 Agent installation (OpenCode binary)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-WeightsLab provisions the OpenCode standalone binary itself, no Node.js
-required, the first time it is needed (on ``import weightslab``,
+WeightsLab works with OpenCode v1 and v2. It uses the ``opencode`` on your
+``PATH`` when there is one, and otherwise provisions the standalone binary
+itself, no Node.js required, the first time it is needed (on ``import weightslab``,
 ``weightslab start``, ``weightslab start example``, or the first agent use).
 It is fetched once into a per-user cache and reused. These control that.
 
@@ -949,8 +955,14 @@ It is fetched once into a per-user cache and reused. These control that.
        import/start pre-warm).
    * - ``WEIGHTSLAB_OPENCODE_VERSION``
      - *(pinned)*
-     - Override the OpenCode version WeightsLab provisions. Each release pins a
-       known-good version; set this only to track a different one.
+     - Override the OpenCode version WeightsLab provisions, and use that one even
+       when an ``opencode`` is on ``PATH``. Each release pins a known-good
+       version (a 2.x); 1.x versions work too, e.g. ``1.18.23``.
+   * - ``WEIGHTSLAB_OPENCODE_PREFER_MANAGED``
+     - *(unset)*
+     - ``1`` uses the provisioned OpenCode instead of the ``opencode`` on your
+       ``PATH``. By default yours comes first, whether v1 or v2: your OpenCode
+       configuration was written for it.
    * - ``WEIGHTSLAB_OPENCODE_HOME``
      - *(per-user cache)*
      - Directory the managed binary is installed under. Defaults to the

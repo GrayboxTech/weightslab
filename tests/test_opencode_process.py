@@ -16,6 +16,7 @@ temp directory, not mocked away.
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,17 @@ class TestResolveOrSpawnUnit(unittest.TestCase):
         self.assertIn("opencode", result["error"])
 
 
+class TestFreePort(unittest.TestCase):
+    def test_a_port_somebody_listens_on_is_not_free(self):
+        with socket.socket() as busy:
+            busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as HTTPServer does
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            port = busy.getsockname()[1]
+            self.assertNotEqual(opencode_process.free_port(port), port)
+        self.assertEqual(opencode_process.free_port(port), port)
+
+
 class TestResolveOrSpawnRealSubprocess(unittest.TestCase):
     """Exercises the actual subprocess.Popen + health-poll + lock-file-write
     path against a real (fake-OpenCode) child process, not a mock."""
@@ -190,11 +202,6 @@ class TestResolveOrSpawnRealSubprocess(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
         self.addCleanup(stop_workspace_server, self.tmp)
-        self._timeout_patch = patch.object(opencode_process, "OPENCODE_START_TIMEOUT", 5.0)
-        self._timeout_patch.start()
-
-    def tearDown(self):
-        self._timeout_patch.stop()
 
     def test_first_caller_spawns_and_writes_the_lock_file(self):
         with patch.object(opencode_process, "resolve_opencode_argv", return_value=_FAKE_ARGV):
@@ -226,7 +233,7 @@ class TestResolveOrSpawnRealSubprocess(unittest.TestCase):
     def test_never_becoming_healthy_times_out_and_reports_an_error(self):
         hanging_argv = [sys.executable, "-c", "import time; time.sleep(60)"]
         with patch.object(opencode_process, "resolve_opencode_argv", return_value=hanging_argv):
-            result = opencode_process.resolve_or_spawn_opencode(self.tmp)
+            result = opencode_process.resolve_or_spawn_opencode(self.tmp, timeout=3.0)
         self.assertFalse(result["ok"])
         self.assertIn("did not come up", result["error"])
         self.assertIsNone(opencode_process.read_lock(self.tmp))
