@@ -196,6 +196,9 @@ class ExperimentHashGenerator:
             arch_info.append(f"init_step:{int(model_init_step)}")
             if self.model_revision:
                 arch_info.append(f"revision:{self.model_revision}")
+            signature = getattr(model, 'architecture_signature', None)
+            if isinstance(signature, str):
+                arch_info.append(f"signature:{signature}")
 
             # Layer structure
             modules = model.model.named_modules() if hasattr(model, 'model') else model.named_modules()

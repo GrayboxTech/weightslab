@@ -592,26 +592,37 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
                         message="Checkpoint manager not initialized"
                     )
 
-            # Load checkpoint by hash
-            if load_weights_only and target_step is not None:
-                success = checkpoint_manager.load_state(
-                    experiment_hash,
-                    load_model=True,
-                    load_weights=True,
-                    load_config=True,
-                    load_data=True,
-                    load_logger=False, # Don't load logger for weights-only restore to avoid overwriting signals,
-                    target_step=target_step,
+            # Load checkpoint by hash. Pausing only stops the NEXT step: the one
+            # in flight still needs its weights for the backward pass ("modified
+            # by an inplace operation", which ended the training script).
+            if not try_acquire_rlock():
+                return pb2.RestoreCheckpointResponse(
+                    success=False,
+                    message=(f"The training or evaluation step in progress did not finish within "
+                             f"{_GRPC_LOCK_TIMEOUT_S:.0f}s; training is paused, try again")
                 )
-            else:
-                # The run's hyperparameters too: left as they were, resuming
-                # trained the restored weights with the previously loaded run's
-                # settings, and so logged under that run's hash.
-                success = checkpoint_manager.load_state(
-                    experiment_hash,
-                    load_config=True,
-                    load_logger=False,  # don't overwrite the signals already in memory
-                )
+            try:
+                if load_weights_only and target_step is not None:
+                    success = checkpoint_manager.load_state(
+                        experiment_hash,
+                        load_model=True,
+                        load_weights=True,
+                        load_config=True,
+                        load_data=True,
+                        load_logger=False, # Don't load logger for weights-only restore to avoid overwriting signals,
+                        target_step=target_step,
+                    )
+                else:
+                    # The run's hyperparameters too: left as they were, resuming
+                    # trained the restored weights with the previously loaded run's
+                    # settings, and so logged under that run's hash.
+                    success = checkpoint_manager.load_state(
+                        experiment_hash,
+                        load_config=True,
+                        load_logger=False,  # don't overwrite the signals already in memory
+                    )
+            finally:
+                weightslab_rlock.release()
 
             # Reply
             if success:
@@ -643,16 +654,18 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
                     )
                 )
             else:
-                logger.warning(f"Failed to restore checkpoint: {experiment_hash}")
+                reason = getattr(checkpoint_manager, "load_failure", "")
+                reason = f": {reason}" if reason and isinstance(reason, str) else ""
+                logger.warning(f"Failed to restore checkpoint: {experiment_hash}{reason}")
                 self._log_audit(
                     "checkpoint_restore",
                     "failed",
                     {"checkpoint_id": experiment_hash},
-                    error=f"Failed to restore checkpoint {experiment_hash}",
+                    error=f"Failed to restore checkpoint {experiment_hash}{reason}",
                 )
                 return pb2.RestoreCheckpointResponse(
                     success=False,
-                    message=f"Failed to restore checkpoint {experiment_hash}"
+                    message=f"Failed to restore checkpoint {experiment_hash}{reason}"
                 )
         except Exception as e:
             logger.error(f"Error during checkpoint restore: {str(e)}")

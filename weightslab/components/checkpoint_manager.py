@@ -72,6 +72,32 @@ logger = logging.getLogger(__name__)
 # for that run (e.g. predictions kept in the script's own files).
 _EXPERIMENT_LOAD_HOOKS: List[Any] = []
 
+# (describe, build) of the integration whose models are rebuilt from a small
+# description rather than from a pickled architecture (register_model_spec).
+_MODEL_SPEC: Optional[tuple] = None
+
+
+def register_model_spec(describe, build) -> None:
+    """Let checkpoints carry how to rebuild their model.
+
+    ``describe(model)`` returns a picklable dict, stored in every weights
+    checkpoint, or None when it does not know the model. When a run is loaded,
+    ``build(description)`` returns the model to register (already wrapped)
+    before its weights are put in, or None when the live model already is that
+    one. For live models that cannot be pickled whole (Ultralytics)."""
+    global _MODEL_SPEC
+    _MODEL_SPEC = (describe, build)
+
+
+def _describe_model(model) -> Optional[Dict[str, Any]]:
+    if _MODEL_SPEC is None or model is None:
+        return None
+    try:
+        return _MODEL_SPEC[0](model)
+    except Exception as e:
+        logger.warning(f"Could not describe the model for its checkpoints: {e}")
+        return None
+
 
 def _unwrap_ledger_model():
     """The registered model object (not its Proxy), or None."""
@@ -281,6 +307,8 @@ class CheckpointManager:
                 f"{len(self.discovered_root_dirs)} experiment root(s); current experiment "
                 f"{self.current_exp_hash} from {self.root_log_dir}")
             return
+
+        self._record_unlisted_runs()
 
         # Automatically resume latest state when an existing root_log_dir is provided
         self._bootstrap_latest_state(load_model=load_model, load_config=load_config, load_data=load_data, force=self.first_time)
@@ -1043,6 +1071,56 @@ class CheckpointManager:
         runs.sort(key=lambda x: x.get('last_used') or x.get('created') or '', reverse=True)
         return runs
 
+    @_writes()
+    def _record_unlisted_runs(self) -> None:
+        """Add to the manifest the runs that only left weight files.
+
+        Until v3.0.3 a run that changed while training (its model or data
+        registered after ``wl.start_training()``, a tag set without pausing)
+        saved its weights but was not recorded, so it could not be loaded."""
+        manifest = self._load_manifest()
+        experiments = manifest.setdefault('experiments', {})
+        latest: Dict[str, tuple] = {}
+        for path in self.models_dir.glob("*/*_step_*.pt"):
+            exp_hash = path.name.split("_step_", 1)[0]
+            step = self._extract_step_from_checkpoint_name(path.name)
+            if step is None or len(exp_hash) != 24 or exp_hash in experiments \
+                    or exp_hash[8:-8] != path.parent.name:
+                continue
+            if exp_hash not in latest or step > latest[exp_hash][0]:
+                latest[exp_hash] = (step, path)
+        for exp_hash, (step, path) in latest.items():
+            saved = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+            experiments[exp_hash] = {
+                'hp_hash': exp_hash[:8], 'model_hash': exp_hash[8:16], 'data_hash': exp_hash[16:],
+                'created': saved, 'last_used': saved,
+                'latest_weight_checkpoint': path.name, 'latest_weight_step': step,
+            }
+            logger.info(f"Run {exp_hash} had weights (step {step}) but was not listed: recorded")
+        if latest:
+            self._write_manifest(manifest)
+
+    @_writes()
+    def forget_unstarted_run(self, exp_hash: Optional[str]) -> None:
+        """Drop *exp_hash* from the manifest if it is a run opened before its
+        model existed (model hash ``00000000``) that trained nothing: no
+        weights, no signal. Anything else is left alone."""
+        if not exp_hash or exp_hash[8:-8] != "00000000":
+            return
+        manifest = self._load_manifest()
+        info = (manifest.get('experiments') or {}).get(exp_hash)
+        if info is None or info.get('latest_weight_checkpoint'):
+            return
+        signal_logger = self._history_logger()
+        if signal_logger is not None and hasattr(signal_logger, 'run_signal_segments') and any(
+                not str(s).startswith(self.SYSTEM_SIGNAL_PREFIXES)
+                for s, _lo, _hi in signal_logger.run_signal_segments(exp_hash)):
+            return
+        del manifest['experiments'][exp_hash]
+        if manifest.get('latest_hash') == exp_hash:
+            manifest['latest_hash'] = None
+        self._write_manifest(manifest)
+
     def rename_run(self, exp_hash: str, new_name: str) -> bool:
         """Rename a run's ``experiment_name`` in the manifest.
 
@@ -1283,6 +1361,7 @@ class CheckpointManager:
                 f"[WARNING] {Path(skip).name if skip else 'The latest checkpoint'} of {exp_hash[:16]} does not fit "
                 f"its architecture ({str(cause).splitlines()[0][:200]}); restored step {step} instead ({path.name})")
             return step
+        self.load_failure = "none of its weight checkpoints fits its model"
         logger.error(
             f"[ERROR] Cannot restore the weights of {exp_hash[:16]}: none of its checkpoints fits its "
             f"architecture ({str(cause).splitlines()[0][:200]}). The architecture was restored, its weights were not.")
@@ -2132,6 +2211,9 @@ class CheckpointManager:
             'exp_hash': self.current_exp_hash,
             'rng_state': capture_rng_state(), # Capture RNG state for reproducible training
         }
+        model_spec = _describe_model(model)
+        if model_spec is not None:
+            checkpoint['model_spec'] = model_spec
 
         # Capture dataloader iteration state(s) for reproducible resume (support multiple loaders)
         try:
@@ -2306,7 +2388,7 @@ class CheckpointManager:
         if self._pending_previous_architecture is not None:
             return
         model_hash = self.current_exp_hash[8:-8]
-        if self._architecture_file(model_hash).exists():
+        if self._architecture_file(model_hash).exists() or _describe_model(model) is not None:
             return
         try:
             self._pending_previous_architecture = (model_hash, self._serialize_architecture(model))
@@ -2382,6 +2464,10 @@ class CheckpointManager:
             logger.debug(f"Architecture already saved for {self.current_exp_hash[8:-8]}")
             return arch_file
 
+        # Its weights checkpoints already say how to rebuild it.
+        if _describe_model(model) is not None:
+            return None
+
         # Remove links to lock objects in the model
         if hasattr(model, 'guard_training_context'):
             del model.guard_training_context
@@ -2389,8 +2475,8 @@ class CheckpointManager:
             del model.guard_testing_context
 
         # Save
+        tmp_arch_file = arch_file.with_name(arch_file.name + '.tmp')
         try:
-            tmp_arch_file = arch_file.with_suffix(arch_file.suffix)
 
             # Try dill first (better for custom classes)
             if dill is not None:
@@ -2415,6 +2501,8 @@ class CheckpointManager:
             return arch_file
         except Exception as e:
             import traceback
+            # Not left half-written: it would be taken for this model's architecture.
+            tmp_arch_file.unlink(missing_ok=True)
             logger.error(f"Failed to save model architecture: {e}")
             logger.debug(f"Full traceback:\n{traceback.format_exc()}")
             return None
@@ -3188,6 +3276,16 @@ class CheckpointManager:
                     result['loaded_components'].add('weights')
                     step = result['weights'].get('step', 0)
 
+                    # Another model than the live one: rebuild it from the
+                    # description its checkpoint carries (register_model_spec).
+                    spec = result['weights'].get('model_spec') if load_model else None
+                    if spec and result['model'] is None and _MODEL_SPEC is not None:
+                        rebuilt = _MODEL_SPEC[1](spec)
+                        if rebuilt is not None:
+                            result['model'] = rebuilt
+                            result['loaded_components'].add('model')
+                            logger.info(f" [OK] Rebuilt the model of {exp_hash[:16]} from its checkpoint")
+
                     # Bring the projection back to the same moment as these
                     # weights (see _save_projection_sidecar). Without it the
                     # restored model's features would be read through an
@@ -3386,6 +3484,11 @@ class CheckpointManager:
         logger.info(f"Loading and applying state: {exp_hash[:16]}...")
         logger.info(f"{'='*60}")
 
+        # The errors of THIS load: kept from an earlier one, a single run that
+        # could not be loaded made every later load report a failure too.
+        self.error_loading_checkpoint = []
+        self.load_failure = ""   # why it failed, for the user who asked
+
         # A step on a merged run's curve may belong to a run merged into it,
         # whose weight files are still saved under that run's own hash.
         requested_hash = exp_hash
@@ -3415,6 +3518,7 @@ class CheckpointManager:
             force=force
         )
         if not checkpoint_data['loaded_components']:
+            self.load_failure = "no saved state was found for it"
             logger.warning("No components were loaded")
             return False
 
@@ -3530,6 +3634,9 @@ class CheckpointManager:
                             # Registering None here used to "succeed" and leave the
                             # ledger without a model: the next forward of the
                             # training loop died with "Proxy target not set".
+                            self.load_failure = (
+                                "its weights are those of another model, and nothing was saved to rebuild "
+                                f"that model ({str(weights_error).splitlines()[0][:200]})")
                             logger.error(
                                 f"[ERROR] Cannot restore {exp_hash[:16]}: its weights do not fit the current "
                                 "model (the architecture changed since, e.g. neurons were added or pruned) "

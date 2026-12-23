@@ -97,11 +97,15 @@ def fn_tap(namespace, name: str) -> Callable[[], Any]:
     """Tap a function reference in a module namespace (e.g.
     `ul_loss.bbox_iou`). UL still does the call; we record the result."""
     box = {"v": None}
+    # Tap the original, not an earlier tap: the pack is installed again on a
+    # model a checkpoint restore rebuilt, and taps must not pile up.
     _orig = getattr(namespace, name)
+    _orig = getattr(_orig, "_wl_tapped", _orig)
     def _t(*a, **kw):
         out = _orig(*a, **kw)
         box["v"] = out.detach() if hasattr(out, "detach") else out
         return out
+    _t._wl_tapped = _orig
     setattr(namespace, name, _t)
     return lambda: box["v"]
 
@@ -209,12 +213,26 @@ def _ship_round(signals, channels, batch):
                 logger.debug("Signal %s channel emit failed: %s", s.name, e)
 
 
-def install_train_pipeline(model, signals: list[Signal]):
-    """Sync point: `criterion.get_assigned_targets_and_loss(preds, batch)`."""
+def detection_criterion(model):
+    """The model's detection loss, created if the model has none yet.
+
+    An end-to-end head (YOLO26, the 8.4.x default, and YOLOv10) has two of
+    them, `one2many` and `one2one`, behind an `E2ELoss` that computes nothing
+    itself. The one-to-one branch is the one UL reports as `loss_items`, so the
+    per-sample signals are taken there too."""
     if getattr(model, "criterion", None) is None:
         model.criterion = model.init_criterion()
-    crit = model.criterion
-    channels = _make_channels(signals)
+    return getattr(model.criterion, "one2one", model.criterion)
+
+
+def install_train_pipeline(model, signals: list[Signal], channels: Optional[dict] = None):
+    """Sync point: `criterion.get_assigned_targets_and_loss(preds, batch)`.
+
+    Returns the channels, to hand back when the same signals are installed on
+    another model object (a restored checkpoint's)."""
+    crit = detection_criterion(model)
+    known = channels or {}
+    channels = {**known, **_make_channels([s for s in signals if s.name not in known])}
     _orig = crit.get_assigned_targets_and_loss
     def _ship(preds, batch):
         res = _orig(preds, batch)
@@ -222,6 +240,7 @@ def install_train_pipeline(model, signals: list[Signal]):
             _ship_round(signals, channels, batch)
         return res
     crit.get_assigned_targets_and_loss = _ship
+    return channels
 
 
 def install_val_pipeline(validator, signals: list[Signal]):
@@ -268,16 +287,19 @@ def _overlay_dict(nms_preds, img_hw):
 def default_train_signals(model, signals_cfg: dict = {}) -> list[Signal]:
     """Default UL-detection train signals: per-sample cls/box/dfl. If the
     model exposes a `Detect` head, a live preds overlay rides on the cls
-    signal. Compose with user signals: `default_train_signals(m) + [...]`."""
-    if getattr(model, "criterion", None) is None:
-        model.criterion = model.init_criterion()
-    crit = model.criterion
+    signal. Compose with user signals: `default_train_signals(m) + [...]`.
+
+    A model without distribution bins (`reg_max=1`, YOLO26) has no DFL: it
+    trains its boxes on an L1 distance UL computes inline, so there is no
+    per-sample dfl signal for it."""
+    crit = detection_criterion(model)
     bl = crit.bbox_loss
     detect_head = next((m for m in model.modules() if isinstance(m, Detect)), None)
 
     get_bce = fwd_hook(crit.bce) # bce is a plain nn.Module
     get_iou = fn_tap(ul_loss, "bbox_iou") # bbox_iou is a plain function
-    get_dfl = method_call_tap(bl, "dfl_loss") # DFLoss overrides __call__
+    has_dfl = getattr(bl, "dfl_loss", None) is not None
+    get_dfl = method_call_tap(bl, "dfl_loss") if has_dfl else None # DFLoss overrides __call__
     get_bl_args = pre_hook(bl)
 
     def _fg_state():
@@ -329,8 +351,9 @@ def default_train_signals(model, signals_cfg: dict = {}) -> list[Signal]:
     signals = [
         Signal("train/cls_per_sample", "loss", reduce=cls_r),
         Signal("train/box_per_sample", "loss", reduce=box_r),
-        Signal("train/dfl_per_sample", "loss", reduce=dfl_r),
     ]
+    if has_dfl:
+        signals.append(Signal("train/dfl_per_sample", "loss", reduce=dfl_r))
 
     # Live preds overlay on the cls signal — only if there's a Detect head.
     # Reuses UL's own `_inference` + `non_max_suppression` (no math rewrite).
@@ -344,7 +367,18 @@ def default_train_signals(model, signals_cfg: dict = {}) -> list[Signal]:
         nms_cfg['iou_thres'] = iou_thres
 
         def overlay_p(batch):
-            y = detect_head._inference(get_det())
+            out = get_det()
+            if isinstance(out, dict) and "one2one" in out:
+                # Dual head: decode the branch the model predicts with. The
+                # one-to-one one is already duplicate-free (no NMS).
+                e2e = bool(getattr(detect_head, "end2end", True))
+                y = detect_head._inference(out["one2one" if e2e else "one2many"])
+                if e2e:
+                    y = detect_head.postprocess(y.permute(0, 2, 1))
+                    nms = [p[p[:, 4] > nms_cfg['conf_thres']] for p in y]
+                    return _overlay_dict(nms, batch["img"].shape[-2:])
+            else:
+                y = detect_head._inference(out)
             nms = non_max_suppression(
                 y,
                 **nms_cfg
@@ -389,10 +423,12 @@ def default_val_signals(validator, signals_cfg: dict = {}) -> list[Signal]:
 
 # ─── top-level API (back-compat with the existing trainer.py calls) ────
 
-def install_per_sample_signals(model, signals_cfg: dict = {}):
+def install_per_sample_signals(model, signals_cfg: dict = {}, channels: Optional[dict] = None):
     """Default train pipeline. Equivalent to:
-        install_train_pipeline(model, default_train_signals(model))"""
-    install_train_pipeline(model, default_train_signals(model, signals_cfg=signals_cfg))
+        install_train_pipeline(model, default_train_signals(model))
+    Returns its channels (see `install_train_pipeline`)."""
+    return install_train_pipeline(
+        model, default_train_signals(model, signals_cfg=signals_cfg), channels)
 
 
 def install_per_sample_val_signals(validator, signals_cfg: dict = {}):
