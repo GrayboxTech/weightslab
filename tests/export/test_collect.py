@@ -202,6 +202,14 @@ class TestCollectImageAnnotations:
         assert (s3.width, s3.height) == (12, 10) # from the mask shape, not the default
         assert len(s3.boxes) == 0
 
+    def test_boxes_between_0_and_1_are_scaled_to_the_image(self):
+        index = pd.MultiIndex.from_tuples([("s1", 0)], names=["sample_id", "annotation_id"])
+        df = pd.DataFrame({"origin": ["train"], "target": [np.array([[0.25, 0.5, 1.0, 1.0, 1.0, 1.0]])]}, index=index)
+        with patch("weightslab.backend.ledgers.get_dataframe", return_value=self._mock_manager(df)):
+            (image,) = collect_image_annotations(class_names=["a", "b"], default_image_size=(200, 100))
+        (box,) = image.boxes
+        assert (box.x1, box.y1, box.x2, box.y2, box.label) == (50.0, 50.0, 200.0, 100.0, "b")
+
     def test_segmentation_mask_extracts_polygons_per_class(self):
         pytest.importorskip("cv2", reason="opencv not installed")
         class_names = {1: "cat", 2: "dog"}
