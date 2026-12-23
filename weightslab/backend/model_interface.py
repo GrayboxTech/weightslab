@@ -96,6 +96,8 @@ class ModelInterface(NetworkWithOps):
             weak: bool = False,
             skip_previous_auto_load: bool = False,
             log_model_signals: bool = True,
+            optimizer_factory=None,
+            architecture_signature: str = None,
             **_
     ):
         """
@@ -137,6 +139,14 @@ class ModelInterface(NetworkWithOps):
                 training step, so a model-only integration (no wrapped
                 loss/metric) still produces experiment history for the UI, the
                 report and ``wl.write_history()``. Defaults to True.
+            optimizer_factory (callable, optional): ``fn(model) -> torch optimizer``
+                used when the optimizer has to be rebuilt for new parameters (a
+                checkpoint restore that replaced the model, an architecture edit).
+                For optimizers whose param groups matter; by default the same class
+                is instantiated with one group and the current learning rate.
+            architecture_signature (str, optional): Added to the model hash, for
+                models whose layer names and types do not tell two architectures
+                apart.
 
         Returns:
             None: This method initializes the object and does not return any value.
@@ -144,6 +154,8 @@ class ModelInterface(NetworkWithOps):
         super(ModelInterface, self).__init__()
 
         self._log_model_signals = bool(log_model_signals)
+        self._optimizer_factory = optimizer_factory
+        self.architecture_signature = architecture_signature
 
         # Sanity check of the compute_dependencies and use_onnx flags
         # if compute_dependencies:
@@ -601,8 +613,28 @@ class ModelInterface(NetworkWithOps):
         default) would silently invalidate any optimizer that was created
         before this load_state_dict call, because the optimizer holds
         references to the old Parameter objects.
+
+        Weights of another architecture are refused before anything is
+        touched: torch copies every tensor that fits and only then raises, so
+        the model (and its age) ended up half another run's.
         """
+        if strict:
+            self._check_shapes(state_dict)
         super().load_state_dict(state_dict, strict=strict, assign=False)
+
+    def _check_shapes(self, state_dict) -> None:
+        own = self.model.state_dict()
+        wrong = []
+        for name, value in state_dict.items():
+            mine = own.get(name)
+            if not isinstance(value, th.Tensor) or not isinstance(mine, th.Tensor):
+                continue
+            if th.nn.parameter.is_lazy(mine) or mine.ndim == 0 or value.shape == mine.shape:
+                continue
+            wrong.append(f"{name} is {tuple(value.shape)} in the checkpoint, {tuple(mine.shape)} in the model")
+        if wrong:
+            more = f" (and {len(wrong) - 3} more)" if len(wrong) > 3 else ""
+            raise RuntimeError(f"size mismatch: {'; '.join(wrong[:3])}{more}")
 
     def parameters(self, recurse = True):
         return self.model.parameters(recurse)
@@ -686,6 +718,10 @@ class ModelInterface(NetworkWithOps):
             if opt == None:
                 return
 
+            if self._optimizer_factory is not None:
+                wl.watch_or_edit(self._optimizer_factory(model), flag='optimizer')
+                continue
+
             # Create a new optimizer instance with the same class, but updated parameters and lr
             optimizer_class = type(opt.optimizer)
 
@@ -746,16 +782,15 @@ class ModelInterface(NetworkWithOps):
             batched_age = int(self.get_age())
             if batched_age > 0 and (batched_age % self._checkpoint_auto_every_steps) == 0:
                 try:
-                    # Update hash for current experiment state (marks changes as pending, doesn't dump)
-                    _, _, changed_components = existing_manager.update_experiment_hash()
-                    # If model architecture changed, save it
-                    if 'model' in changed_components:
-                        try:
-                            existing_manager.save_model_architecture()
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                    # Something changed since the last dump (a tag, a setting, a
+                    # model registered after training started): the steps from here
+                    # on belong to a new run. Record it now, training is not going
+                    # to be "resumed" -- left pending, the run was missing from the
+                    # manifest and its weights could never be loaded back.
+                    existing_manager.update_experiment_hash()
+                    existing_manager.save_pending_changes()
+                except Exception as e:
+                    logger.warning(f"Could not record the run being trained: {e}")
                 try:
                     # Save model weights checkpoint (no pending dump here)
                     existing_manager.save_model_checkpoint(

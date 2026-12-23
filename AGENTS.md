@@ -446,6 +446,15 @@ channel fires on a sample when its largest |value| exceeds 1e-6 x the layer's
 largest |value| on it (an untrained net whose whole signal sits at 1e-6 scale
 is not "dead"; exact zeros always are).
 
+**A run does not load ("its weights are those of another model").** Runs of one
+root may have different architectures. A checkpoint can bring its model back when
+it holds an architecture (saved around prune / add edits) or, for Ultralytics, a
+`model_spec`: the model without its weights, in every checkpoint since v3.0.3
+(`integrations/ultralytics/restore.py`; `register_model_spec` in
+`checkpoint_manager.py` for another library). Otherwise load it from a script that
+builds the same model. A restore waits for the training step in flight; a run
+with fewer classes than the current dataset loads but keeps training paused.
+
 **Large weights/images fail to transfer.** Raise `GRPC_MAX_MESSAGE_BYTES`.
 
 **uv: "No solution found … only torchmetrics==1.0.3 is available".** The

@@ -156,9 +156,10 @@ persisted history export, and a CLI/UI report.
 
    Pass ``step=`` when no model is wrapped. The x-axis of a signal normally comes
    from the registered model's age; with the model level absent, the caller's
-   ``step`` is what places the point, otherwise every value would land on the same
-   step. A wrapped model always wins over the argument, so the same call is correct
-   in a full integration.
+   ``step`` is what places the point. Without it, the steps done under
+   ``wl.guard_training_context`` in this process are counted, starting at 0 again
+   on a restart. A wrapped model always wins over the argument, so the same call is
+   correct in a full integration.
 
 Scope of a logger-only run:
 

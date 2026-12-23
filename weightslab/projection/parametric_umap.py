@@ -1129,6 +1129,13 @@ def resolve_module(model):
             # `self.model` (a backbone) beside its own head; descending into
             # it would hook the backbone and never see the head's input.
             inner = getattr(current, "model", None) if isinstance(current, _Wrapper) else None
+            if inner is None:
+                # ...and torch's own wrappers (DDP / DataParallel, torch.compile):
+                # layer names and calls are those of the module they hold.
+                if isinstance(current, (nn.parallel.DistributedDataParallel, nn.DataParallel)):
+                    inner = current.module
+                else:
+                    inner = vars(current).get("_modules", {}).get("_orig_mod")
             if isinstance(inner, nn.Module) and inner is not current:
                 current = inner
                 continue

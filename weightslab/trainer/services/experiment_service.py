@@ -9,7 +9,8 @@ import pandas as pd
 import weightslab.proto.experiment_service_pb2 as pb2
 import weightslab.proto.experiment_service_pb2_grpc as pb2_grpc
 
-from weightslab.components.global_monitoring import weightslab_rlock, try_acquire_rlock, _GRPC_LOCK_TIMEOUT_S
+from weightslab.components.global_monitoring import (
+    weightslab_rlock, try_acquire_rlock, _GRPC_LOCK_TIMEOUT_S, guard_training_context, pause_controller)
 from weightslab.trainer.trainer_tools import get_hyper_parameters_pb, get_layer_representation, get_layer_representations, get_data_set_representation
 from weightslab.backend.ledgers import set_hyperparam, list_hyperparams, resolve_hp_name, get_hyperparams
 from weightslab.backend import ledgers
@@ -577,41 +578,57 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
             if trainer:
                 logger.info("Pausing training before restore...")
                 trainer.pause()
-                if "is_training" in hp:
-                    hp['is_training'] = False
-                else:
+                if hp is not None:
                     hp["is_training"] = False
 
             # Get checkpoint manager and load state
             checkpoint_manager = components.get("checkpoint_manager")
             if checkpoint_manager == None:
-                checkpoint_manager = ledgers.get_checkpoint_manager()
+                checkpoint_manager = self._get_checkpoint_manager()
                 if checkpoint_manager == None:
                     return pb2.RestoreCheckpointResponse(
                         success=False,
                         message="Checkpoint manager not initialized"
                     )
 
-            # Load checkpoint by hash
-            if load_weights_only and target_step is not None:
-                success = checkpoint_manager.load_state(
-                    experiment_hash,
-                    load_model=True,
-                    load_weights=True,
-                    load_config=True,
-                    load_data=True,
-                    load_logger=False, # Don't load logger for weights-only restore to avoid overwriting signals,
-                    target_step=target_step,
+            # Load checkpoint by hash. Pausing only stops the NEXT step: the one
+            # in flight still needs its weights for the backward pass ("modified
+            # by an inplace operation", which ended the training script).
+            if not try_acquire_rlock():
+                return pb2.RestoreCheckpointResponse(
+                    success=False,
+                    message=(f"The training or evaluation step in progress did not finish within "
+                             f"{_GRPC_LOCK_TIMEOUT_S:.0f}s; training is paused, try again")
                 )
-            else:
-                # The run's hyperparameters too: left as they were, resuming
-                # trained the restored weights with the previously loaded run's
-                # settings, and so logged under that run's hash.
-                success = checkpoint_manager.load_state(
-                    experiment_hash,
-                    load_config=True,
-                    load_logger=False,  # don't overwrite the signals already in memory
-                )
+            try:
+                if load_weights_only and target_step is not None:
+                    success = checkpoint_manager.load_state(
+                        experiment_hash,
+                        load_model=True,
+                        load_weights=True,
+                        load_config=True,
+                        load_data=True,
+                        load_logger=False, # Don't load logger for weights-only restore to avoid overwriting signals,
+                        target_step=target_step,
+                    )
+                else:
+                    # The run's hyperparameters too: left as they were, resuming
+                    # trained the restored weights with the previously loaded run's
+                    # settings, and so logged under that run's hash.
+                    success = checkpoint_manager.load_state(
+                        experiment_hash,
+                        load_config=True,
+                        load_logger=False,  # don't overwrite the signals already in memory
+                    )
+            finally:
+                weightslab_rlock.release()
+
+            # What the run or this session did not wrap (left alone), or why it failed
+            describe = getattr(checkpoint_manager, "describe_last_load", None)
+            details = describe() if callable(describe) else ""
+            details = details if isinstance(details, str) else ""
+            report = getattr(checkpoint_manager, "last_load_report", None)
+            weights_loaded = "weights" in report["loaded"] if isinstance(report, dict) else True
 
             # Reply
             if success:
@@ -638,22 +655,20 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
                     success=True,
                     message=(
                         f"Weights restored from checkpoint {experiment_hash}"
-                        if load_weights_only and target_step is not None
+                        if load_weights_only and target_step is not None and weights_loaded
                         else f"Checkpoint {experiment_hash} restored successfully"
-                    )
+                    ) + (f": {details}" if details else "")
                 )
             else:
-                logger.warning(f"Failed to restore checkpoint: {experiment_hash}")
+                message = f"Failed to restore checkpoint {experiment_hash}" + (f": {details}" if details else "")
+                logger.warning(message)
                 self._log_audit(
                     "checkpoint_restore",
                     "failed",
                     {"checkpoint_id": experiment_hash},
-                    error=f"Failed to restore checkpoint {experiment_hash}",
+                    error=message,
                 )
-                return pb2.RestoreCheckpointResponse(
-                    success=False,
-                    message=f"Failed to restore checkpoint {experiment_hash}"
-                )
+                return pb2.RestoreCheckpointResponse(success=False, message=message)
         except Exception as e:
             logger.error(f"Error during checkpoint restore: {str(e)}")
             self._log_audit(
@@ -672,7 +687,12 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
         checkpoint_manager = self._ctx.components.get("checkpoint_manager")
         if checkpoint_manager is None:
             checkpoint_manager = ledgers.get_checkpoint_manager()
-        return checkpoint_manager
+        if checkpoint_manager == None:  # noqa: E711 -- also an empty ledger Proxy
+            # Nothing wrapped so far brings one; the runs of a script that wraps
+            # data only are in the data's own directory.
+            pause_controller.create_manager_for_data_only(existing_only=True)
+            checkpoint_manager = ledgers.get_checkpoint_manager()
+        return None if checkpoint_manager == None else checkpoint_manager  # noqa: E711
 
     def ListExperimentRuns(self, request, context):
         """List every run (experiment hash) recorded under this root_log_dir,
@@ -983,7 +1003,7 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
         model = components.get("model") if components else None
         if model is None:
             model = ledgers.get_model()
-        if model is None:
+        if model == None:  # noqa: E711 -- also an empty ledger Proxy
             msg = (
                 "No model registered — nothing to dump. Register one with "
                 "watch_or_edit(model, flag='model')."
@@ -1479,7 +1499,7 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
                         # Set number of steps desired to run before next pause if provided, based on current model age + requested nb_steps
                         if hyper_parameters.HasField("nb_steps"):
                             m = components.get("model") # Get model
-                            m_age = m.get_age()
+                            m_age = m.get_age() if m is not None else guard_training_context.steps_without_model
                             logger.info(f"\n[WeightsLab] UI Command: Define number of steps at {hyper_parameters.nb_steps}")
                             if hyper_parameters.nb_steps > 0:
                                 set_hyperparam(
@@ -1531,9 +1551,7 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
                     if trainer:
                         logger.info("Pausing training before restore...")
                         trainer.pause()
-                    if "is_training" in hp:
-                        hp['is_training'] = False
-                    else:
+                    if hp is not None:
                         hp["is_training"] = False
                 finally:
                     weightslab_rlock.release()
