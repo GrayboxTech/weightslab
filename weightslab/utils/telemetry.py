@@ -1,5 +1,5 @@
-"""Anonymous usage telemetry — fired on first daily import, on `weightslab start`,
-and on `weightslab tunnel`.
+"""Anonymous usage telemetry — fired on first daily import, when Weights Studio is
+started (`weightslab start`) or opened in a browser, and on `weightslab tunnel`.
 
 Opt-out: set WL_NO_TELEMETRY=1 in your environment.
 No personally identifiable information is collected. The raw IP is used
@@ -36,7 +36,8 @@ _import_pinged_this_process = False
 
 
 def _disabled() -> bool:
-    return os.environ.get("WL_NO_TELEMETRY", "0").lower() in ("1", "true", "yes")
+    # Documented as "any non-empty value"; an explicit "off" spelling still means off.
+    return os.environ.get("WL_NO_TELEMETRY", "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def _is_ci() -> bool:
@@ -172,7 +173,7 @@ def ping_import(version: str) -> None:
 
 
 def ping_ui_launch(version: str) -> None:
-    """Async ping on `weightslab start` — at most once per 24 h or version change. No-op in CI."""
+    """Async ping when Weights Studio is started or opened — at most once per 24 h or version change. No-op in CI."""
     if _disabled() or _is_ci():
         return
     if not _ping_due(_LAST_UI_PING_FILE, version):

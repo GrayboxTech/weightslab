@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from weightslab import opencode_process
@@ -182,6 +183,12 @@ class TestResolveOrSpawnRealSubprocess(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         os.environ.pop("OPENCODE_URL", None)
+        # The machine-wide lock lives in the home directory: with the real one,
+        # these tests adopted whatever server the developer had running, and
+        # left their own stand-in recorded there.
+        home = patch.object(Path, "home", return_value=Path(tempfile.mkdtemp()))
+        home.start()
+        self.addCleanup(home.stop)
         self.addCleanup(stop_workspace_server, self.tmp)
         self._timeout_patch = patch.object(opencode_process, "OPENCODE_START_TIMEOUT", 5.0)
         self._timeout_patch.start()
