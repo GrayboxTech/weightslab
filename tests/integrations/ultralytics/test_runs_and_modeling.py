@@ -260,6 +260,26 @@ class TestUltralyticsRuns(unittest.TestCase):
 
         self._train({4: check}, lr=0.03)
 
+    def test_a_refused_load_leaves_the_training_as_it_was(self):
+        # Refused after its weights were read: a file of another part is missing.
+        run_a = self._train({2: lambda t: None}, model="yolo11s.yaml")
+        self._new_process()
+
+        def check(trainer):
+            manager = ledgers.get_checkpoint_manager()
+            (manager.hp_dir / run_a[:8] / f"{run_a[:8]}_config.yaml").unlink()
+            wl.pause_training()
+            ema = trainer.ema.ema
+            before = {k: v.clone() for k, v in ema.state_dict().items() if isinstance(v, th.Tensor)}
+            ok, message = self._restore(run_a)
+            self.assertFalse(ok)
+            self.assertIn("Nothing was changed", message)
+            self.assertIs(trainer.ema.ema, ema)
+            self.assertTrue(all(th.equal(v, before[k]) for k, v in ema.state_dict().items() if k in before))
+            wl.start_training()
+
+        self._train({2: check, 4: lambda t: None}, lr=0.02)
+
     def test_a_frozen_layer_does_not_follow_into_the_loaded_run(self):
         from weightslab.components import model_representation as mr
         manager = mr.ModelRepresentationManager()
