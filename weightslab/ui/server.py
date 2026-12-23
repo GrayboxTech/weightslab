@@ -47,7 +47,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import grpc
 
-from weightslab import opencode_process
+from weightslab import opencode_api, opencode_process
 
 logger = logging.getLogger(__name__)
 
@@ -530,13 +530,7 @@ def _resolve_opencode_argv() -> Optional[list]:
 
 
 def _opencode_healthy(base_url: str, timeout: float = 1.5) -> bool:
-    import urllib.error
-    import urllib.request
-    try:
-        with urllib.request.urlopen(base_url + "/global/health", timeout=timeout) as resp:
-            return 200 <= int(resp.status) < 300
-    except Exception:
-        return False
+    return opencode_process.opencode_healthy(base_url, timeout=timeout)
 
 
 def _cors_origin_variants(origin: Optional[str]) -> list:
@@ -657,7 +651,7 @@ class _OpencodeSession:
                     "Could not provision OpenCode: the managed binary download "
                     "failed (offline?) and no `opencode`/`npx` was found. Restore "
                     "network access, or install Node.js 20+ (provides npx), or "
-                    "`npm i -g opencode-ai`."
+                    "`npm i -g @opencode/cli`."
                 )
                 return {"ok": False, "error": self._error}
 
@@ -673,6 +667,7 @@ class _OpencodeSession:
                 process = subprocess.Popen(
                     cmd,
                     cwd=workspace_dir,
+                    env=opencode_process.spawn_env(argv, f"http://127.0.0.1:{port}"),
                     # Never read; inheriting it fails on Windows when the
                     # parent has none usable (see opencode_process.resolve_or_spawn_opencode).
                     stdin=subprocess.DEVNULL,
@@ -950,11 +945,8 @@ _LOOP_SYSTEM_PREAMBLE = (
 
 
 def _opencode_json_request(base_url: str, path: str, method: str = "GET", body: Optional[dict] = None, timeout: float = 30.0):
-    import urllib.request
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    # v1 paths and shapes; opencode_api translates them for a v2 server.
+    with opencode_api.open_request(base_url, path, method=method, body=body, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -1080,10 +1072,9 @@ def _opencode_send_and_collect(
     slow check-in simply delays that job's next tick rather than blocking
     anything else (each job's timer callback runs independently)."""
     import urllib.error
-    import urllib.request
 
-    stream_req = urllib.request.Request(f"{base_url.rstrip('/')}/event", headers={"Accept": "text/event-stream"})
-    stream = urllib.request.urlopen(stream_req, timeout=timeout)
+    stream = opencode_api.open_request(
+        base_url, "/event", headers={"Accept": "text/event-stream"}, timeout=timeout)
 
     send_errors: list = []
 
@@ -1290,7 +1281,8 @@ class _LoopRegistry:
         try:
             created = _opencode_json_request(
                 base_url, "/session", method="POST",
-                body={"title": f"weightslab-loop-{int(time.time())}"},
+                body={"title": f"weightslab-loop-{int(time.time())}",
+                      "directory": os.path.abspath(workspace_dir)},
             )
             session_id = created["id"]
         except Exception as exc:
@@ -1832,12 +1824,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         if not base:
             return None, None
         import urllib.error
-        import urllib.request
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
-        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opencode_api.open_request(base, path, method=method, body=body, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
                 try:
                     return resp.status, json.loads(raw or "null")
@@ -1973,8 +1961,20 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             # trial and error -- see opencode_process.shell_platform_note()
             # and _default_shell()'s docstring for why guessing was the bug.
             result.update(opencode_process.shell_platform_note())
+            password = opencode_api.password_for(result["url"])
+            if password and self._from_studio_page():
+                result["password"] = password
         status = HTTPStatus.OK if result.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
         self._send_json(status, result)
+
+    def _from_studio_page(self) -> bool:
+        """Whether this request comes from a page this server (or the Vite dev
+        server) serves. The CORS headers here let any site read a reply, and the
+        agent server's password must not reach one: it opens a shell."""
+        origin = self.headers.get("Origin")
+        if not origin or origin in opencode_process.DEFAULT_CORS_ORIGINS:
+            return True
+        return urlsplit(origin).netloc == self.headers.get("Host")
 
     def _start_loop(self):
         """Start a recurring OpenCode-backed monitoring job (the `/loop`
@@ -2396,6 +2396,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
 
         is_index = os.path.abspath(target) == os.path.abspath(index_path)
         if is_index:
+            if not head_only:
+                _ping_ui_opened()
             data = self._render_index(target)
             ctype = "text/html; charset=utf-8"
         else:
@@ -2450,6 +2452,24 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+_ui_open_pinged = False
+
+
+def _ping_ui_opened() -> None:
+    """Usage ping (utils/telemetry.py, same event and opt-out as `weightslab
+    start`) when a browser opens the Studio, however the server was started."""
+    global _ui_open_pinged
+    if _ui_open_pinged:
+        return
+    _ui_open_pinged = True
+    try:
+        from weightslab import __version__
+        from weightslab.utils.telemetry import ping_ui_launch
+        ping_ui_launch(__version__)
+    except Exception as exc:  # noqa: BLE001 -- never break page serving
+        logger.debug(f"Telemetry ping failed: {exc}")
 
 
 def _js_str(value: Optional[str]) -> str:

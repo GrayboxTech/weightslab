@@ -44,11 +44,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import urllib.error
-import urllib.request
 from typing import Optional
+
+from weightslab import opencode_api
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -128,15 +130,21 @@ class OpenCodeChat:
         return {"providerID": provider_id, "modelID": model_id}
 
     def _request(self, path: str, method: str = "GET", body: Optional[dict] = None, headers: Optional[dict] = None):
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        all_headers = {"Content-Type": "application/json"} if body is not None else {}
-        all_headers.update(headers or {})
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=all_headers, method=method)
-        return urllib.request.urlopen(req, timeout=self.timeout)
+        # v1 paths and shapes throughout this class; opencode_api translates
+        # them when the server is a v2.
+        return opencode_api.open_request(self.base_url, path, method=method, body=body,
+                                         headers=headers, timeout=self.timeout)
+
+    def _session_directory(self) -> Optional[str]:
+        """Where the session works. Said outright because an adopted server may
+        have been started somewhere else."""
+        return os.path.abspath(self.workspace_dir) if self.workspace_dir else None
 
     def _create_session(self) -> str:
         try:
-            with self._request("/session", method="POST", body={"title": "weightslab-sdk-agent"}) as resp:
+            with self._request("/session", method="POST", body={
+                "title": "weightslab-sdk-agent", "directory": self._session_directory(),
+            }) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except (urllib.error.URLError, ValueError) as exc:
             raise OpenCodeError(f"Could not create an OpenCode session at {self.base_url}: {exc}") from exc
