@@ -9,7 +9,7 @@ from typing import Any, Optional
 from enum import Enum
 from threading import Event
 
-from weightslab.backend.ledgers import get_hyperparams, set_hyperparam, resolve_hp_name, get_checkpoint_manager, get_model, get_dataloader, list_models, list_dataloaders, list_hyperparams, Proxy
+from weightslab.backend.ledgers import get_hyperparams, set_hyperparam, resolve_hp_name, get_checkpoint_manager, register_checkpoint_manager, get_model, get_dataloader, list_models, list_dataloaders, list_hyperparams, Proxy
 from weightslab.components.tracking import TrackingMode
 from weightslab.watchdog.lock_monitor import MonitoredRLock
 
@@ -177,6 +177,8 @@ class PauseController:
 
         # On resume, first dump any pending changes to checkpoint manager
         self._get_checkpoint_manager()
+        if self.checkpoint_manager == None:
+            self.create_manager_for_data_only()
         if self.checkpoint_manager != None:
             self.checkpoint_manager.update_experiment_hash(first_time=True)
             self.checkpoint_manager.save_pending_changes() # Write pending change to disk
@@ -206,6 +208,33 @@ class PauseController:
         # kept dumping this experiment's checkpoints into the previous one's
         # manifest -- where a reload by the current hash could not find them.
         self.checkpoint_manager = get_checkpoint_manager()
+
+    def create_manager_for_data_only(self, existing_only: bool = False):
+        """Give a run that wraps data only its checkpoint manager.
+
+        Wrapping hyperparameters or a model creates it; with neither, nothing
+        did, and the run had no hash: not listed, its tags and discards not
+        saved per run, its curves lost at exit. It goes where the data's own
+        state already is. Done on resume, when everything a script wraps is
+        wrapped (its hyperparameters or model would bring their own directory).
+
+        ``existing_only``: only when runs were already saved there, so a new
+        session can list and load them before it resumes.
+        """
+        try:
+            for name in list_dataloaders():
+                loader = get_dataloader(name)
+                root = getattr(getattr(loader, 'tracked_dataset', None), '_root_log_dir', None)
+                if root is None or existing_only and not (root / "checkpoints" / "manifest.yaml").is_file():
+                    continue
+                from weightslab.components.checkpoint_manager import CheckpointManager
+                # The session's tags and discards are the live ones: load nothing over them.
+                register_checkpoint_manager(CheckpointManager(root_log_dir=str(root), load_model=False, load_data=False))
+                self._get_checkpoint_manager()
+                logger.info(f"Only data is wrapped: this run is saved under {root}")
+                return
+        except Exception as e:
+            logger.warning(f"Could not create a checkpoint manager for this data-only run: {e}")
 
     def _is_hash_computed(self):
         self._get_checkpoint_manager()
@@ -246,6 +275,15 @@ class GuardContext:
         self.architecture_guard = weightslab_rlock
         self.model = None
         self._context_token = None
+        # Guarded training steps done with no model wrapped: what stands in for
+        # the model's age then (steps of signals, "train N steps").
+        self.steps_without_model = 0
+
+    def current_step_without_model(self) -> int:
+        """The step a signal belongs to when no model is wrapped: the training
+        step running now, else the last one done (as a model's age - 1 is)."""
+        running = get_current_context() == Context.TRAINING
+        return self.steps_without_model if running else max(self.steps_without_model - 1, 0)
 
     def _maybe_pause_at_step(self):
         # Explicit "pause at step N": flag the pause before the lock is taken so
@@ -254,9 +292,7 @@ class GuardContext:
             return
         try:
             model = get_model()
-            if model == None:
-                return
-            m_age = model.get_age()
+            m_age = model.get_age() if model != None else self.steps_without_model
             if m_age <= 0:
                 return
             hp = get_hyperparams(resolve_hp_name())
@@ -348,6 +384,9 @@ class GuardContext:
                     log_signals()
             except Exception as e:
                 logger.debug(f"Model-level signal logging failed: {e}")
+
+        if self.for_training and self.model is None and exc_type is None:
+            self.steps_without_model += 1
 
         # Revert the model state
         if self.model is not None and hasattr(self, '_prev_training_mode'):
