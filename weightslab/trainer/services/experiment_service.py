@@ -630,6 +630,13 @@ class ExperimentService(pb2_grpc.ExperimentServiceServicer):
             report = getattr(checkpoint_manager, "last_load_report", None)
             weights_loaded = "weights" in report["loaded"] if isinstance(report, dict) else True
 
+            # What the run or this session did not wrap (left alone), or why it failed
+            describe = getattr(checkpoint_manager, "describe_last_load", None)
+            details = describe() if callable(describe) else ""
+            details = details if isinstance(details, str) else ""
+            report = getattr(checkpoint_manager, "last_load_report", None)
+            weights_loaded = "weights" in report["loaded"] if isinstance(report, dict) else True
+
             # Reply
             if success:
                 logger.info(f"Successfully restored checkpoint: {experiment_hash}")
