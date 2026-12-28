@@ -29,6 +29,7 @@ import atexit
 import logging
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -45,8 +46,9 @@ _LOGGER = logging.getLogger(__name__)
 # The OpenCode version this weightslab release pins. Kept explicit (not
 # "@latest") so a given weightslab build always provisions a known-good,
 # tested OpenCode -- reproducible installs, no surprise upgrade mid-release.
-# Override with WEIGHTSLAB_OPENCODE_VERSION to track a different one.
-DEFAULT_OPENCODE_VERSION = "1.18.23"
+# Override with WEIGHTSLAB_OPENCODE_VERSION to track a different one, v1 (1.x)
+# included: weightslab speaks both server APIs (see opencode_api.py).
+DEFAULT_OPENCODE_VERSION = "2.6.7"
 
 VERSION_ENV_VAR = "WEIGHTSLAB_OPENCODE_VERSION"
 HOME_ENV_VAR = "WEIGHTSLAB_OPENCODE_HOME"
@@ -54,6 +56,10 @@ HOME_ENV_VAR = "WEIGHTSLAB_OPENCODE_HOME"
 # CI that must stay offline). find_managed_binary() still returns an already
 # provisioned binary; only the network fetch is suppressed.
 AUTODOWNLOAD_ENV_VAR = "WEIGHTSLAB_OPENCODE_AUTODOWNLOAD"
+
+# An `opencode` the user installed themselves is used first. Set to "1" to run
+# the version pinned above instead; naming a version in VERSION_ENV_VAR does too.
+PREFER_MANAGED_ENV_VAR = "WEIGHTSLAB_OPENCODE_PREFER_MANAGED"
 
 _REGISTRY = "https://registry.npmjs.org"
 # Generous: a cold fetch pulls a ~180 MB tarball over the public registry.
@@ -70,6 +76,56 @@ def autodownload_enabled() -> bool:
     if raw in {"0", "false", "no", "off"}:
         return False
     return True
+
+
+def npm_package(version: Optional[str] = None) -> str:
+    """The npm package of an OpenCode version: v2 moved to ``@opencode/cli``."""
+    major = _major(version or pinned_version())
+    return "opencode-ai" if major is not None and major < 2 else "@opencode/cli"
+
+
+def _major(text: str) -> Optional[int]:
+    match = re.search(r"(\d+)\.\d+", text or "")
+    return int(match.group(1)) if match else None
+
+
+_major_cache: dict = {}
+
+
+def binary_major(path: str) -> Optional[int]:
+    """Major version an OpenCode executable reports, or None when it does not
+    run ("1.18.23" on v1, "opencode v2.6.7" on v2)."""
+    path = str(path)
+    if path not in _major_cache:
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL, timeout=20)
+            found = _major(out.stdout) if out.returncode == 0 else None
+        except Exception:  # noqa: BLE001 - missing, not executable, hung
+            found = None
+        if found is None:
+            return None  # not cached: it may be mid-install
+        _major_cache[path] = found
+    return _major_cache[path]
+
+
+def prefer_managed() -> bool:
+    if os.environ.get(VERSION_ENV_VAR, "").strip():
+        return True
+    return os.environ.get(PREFER_MANAGED_ENV_VAR, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def find_host_binary() -> Optional[str]:
+    """The user's own OpenCode, v1 or v2, when it is on PATH and runs."""
+    # opencode2: the name the v2 betas installed under, next to a v1.
+    for name in ("opencode", "opencode2"):
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        if binary_major(exe) is not None:
+            return exe
+        _LOGGER.warning("OpenCode: ignoring %s: `%s --version` failed.", exe, name)
+    return None
 
 
 def _cache_root() -> Path:
@@ -182,7 +238,7 @@ def _is_musl() -> bool:
         return False
 
 
-def candidate_packages() -> List[str]:
+def candidate_packages(version: Optional[str] = None) -> List[str]:
     """Ordered npm package names to try for this host, most-preferred first.
 
     Mirrors opencode-ai/postinstall.mjs's ``packageNames()`` so we resolve the
@@ -192,7 +248,8 @@ def candidate_packages() -> List[str]:
     """
     system = _norm_platform()
     arch = _norm_arch()
-    base = f"opencode-{system}-{arch}"
+    scoped = npm_package(version) == "@opencode/cli"
+    base = f"@opencode/cli-{system}-{arch}" if scoped else f"opencode-{system}-{arch}"
     baseline = arch == "x64" and not _supports_avx2()
 
     if system == "linux":
@@ -218,8 +275,8 @@ def candidate_packages() -> List[str]:
 
 
 def _tarball_url(pkg: str, version: str) -> str:
-    # Standard unscoped-package layout on the npm registry.
-    return f"{_REGISTRY}/{pkg}/-/{pkg}-{version}.tgz"
+    # npm registry layout; the file name leaves the scope out.
+    return f"{_REGISTRY}/{pkg}/-/{pkg.rsplit('/', 1)[-1]}-{version}.tgz"
 
 
 def _extract_binary(tgz_path: Path, dest: Path) -> bool:
@@ -265,7 +322,7 @@ def download_managed_binary(version: Optional[str] = None) -> Optional[Path]:
     """
     version = version or pinned_version()
     dest = managed_binary_path(version)
-    packages = candidate_packages()
+    packages = candidate_packages(version)
     _LOGGER.info(
         "OpenCode: provisioning managed binary %s (%s) -> %s",
         version, packages[0] if packages else "?", dest,
@@ -311,6 +368,16 @@ def find_managed_binary(version: Optional[str] = None) -> Optional[Path]:
     """Return an already-provisioned managed binary, or None. No network."""
     path = managed_binary_path(version)
     return path if _looks_runnable(path) else None
+
+
+def find_any_managed_binary() -> Optional[Path]:
+    """An already-provisioned binary of any version, latest installed first:
+    offline, the one an earlier weightslab left is better than none."""
+    try:
+        found = [p for p in _cache_root().glob(f"*/bin/{_binary_filename()}") if _looks_runnable(p)]
+        return max(found, key=lambda p: p.stat().st_mtime, default=None)
+    except OSError:  # pragma: no cover - unreadable cache
+        return None
 
 
 def ensure_managed_binary(version: Optional[str] = None,
@@ -367,6 +434,9 @@ def ensure_managed_binary_in_background(reason: str = "", logger: Optional[loggi
 
     def _run():
         try:
+            # In this thread: it runs the binary, which import must not wait on.
+            if not prefer_managed() and find_host_binary():
+                return
             log.info("OpenCode not installed — installing now (%s)...", reason or "first use")
             path = download_managed_binary()
             if path:

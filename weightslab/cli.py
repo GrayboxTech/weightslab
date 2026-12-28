@@ -914,7 +914,9 @@ def agent_is_configured() -> bool:
     present so it can be used without any further step:
       * OPENCODE_URL set (explicit server), or
       * a user `.env` present (agent.py loads it), or
-      * a prior `opencode auth login` (its credential store exists).
+      * a prior `opencode auth login` (v1's credential store exists), or
+      * a completed `weightslab agent init` (v2 keeps credentials in a database
+        it also creates without any login, so that one is remembered by us).
 
     Deliberately does NOT count agent_config.yaml: it ships in the repo/wheel and
     only carries URL/model *defaults*, not a credential, so counting it would
@@ -924,7 +926,8 @@ def agent_is_configured() -> bool:
         return True
     if any(p.is_file() for p in _agent_env_files()):
         return True
-    return any(p.is_file() for p in _opencode_auth_paths())
+    from weightslab import opencode_api
+    return any(p.is_file() for p in _opencode_auth_paths()) or opencode_api.signed_in()
 
 
 def _log_agent_config_hint() -> None:
@@ -1167,14 +1170,16 @@ def agent_init(args):
     explicit opt-in that `weightslab start` / `start example` only *hint* at when
     no agent is configured -- nothing here happens implicitly.
     """
-    from weightslab import opencode_binary
+    from weightslab import opencode_api, opencode_binary
 
-    logger.info("Provisioning the OpenCode agent binary (no Node.js required)...")
-    path = opencode_binary.ensure_managed_binary()
+    path = None if opencode_binary.prefer_managed() else opencode_binary.find_host_binary()
+    if not path:
+        logger.info("Provisioning the OpenCode agent binary (no Node.js required)...")
+        path = opencode_binary.ensure_managed_binary()
     if not path:
         logger.error(
             "Could not provision OpenCode (offline?). Retry with network access, "
-            "or install Node.js 20+ and `npm i -g opencode-ai`."
+            "or install Node.js 20+ and `npm i -g @opencode/cli`."
         )
         sys.exit(1)
     logger.info(f"OpenCode ready: {path}")
@@ -1186,7 +1191,10 @@ def agent_init(args):
 
     logger.info("Launching `opencode auth login` — follow the prompts to sign in.")
     try:
-        rc = subprocess.run([str(path), "auth", "login"]).returncode
+        command = [str(path), "auth", "login"]
+        if (opencode_binary.binary_major(path) or 1) >= 2:
+            command.append("--standalone")  # else it leaves a background service running
+        rc = subprocess.run(command).returncode
     except KeyboardInterrupt:
         logger.info("Sign-in cancelled. Re-run `weightslab agent init` anytime.")
         return
@@ -1196,6 +1204,7 @@ def agent_init(args):
             "Re-run `weightslab agent init` to try again."
         )
         sys.exit(rc)
+    opencode_api.mark_signed_in()
     logger.info("Agent initialized. The assistant is now available in `weightslab start`.")
 
 

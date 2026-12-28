@@ -93,7 +93,9 @@ class TestSendAndCollectHappyPath(_FakeServerTestCase):
         ]
         text, _ = self.collect()
         self.assertEqual(text, "caught it")
-        self.assertEqual([r[1] for r in self.server.requests if r[0] == "GET"], ["/event"])
+        gets = [r[1] for r in self.server.requests if r[0] == "GET"]
+        # Which API version answers is looked up first, once per server.
+        self.assertEqual([path for path in gets if path != "/global/health"], ["/event"])
 
     def test_a_later_delta_for_the_same_part_replaces_it_instead_of_appending(self):
         self.server.script = [

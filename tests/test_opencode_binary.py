@@ -10,6 +10,7 @@ host probes (``sys.platform``, ``platform.machine``, AVX2/musl detection).
 
 import io
 import os
+import subprocess
 import stat
 import tarfile
 import tempfile
@@ -57,37 +58,51 @@ class ManagedPathTests(unittest.TestCase):
 
 
 class CandidatePackageTests(unittest.TestCase):
-    def _candidates(self, plat, machine, avx2, musl):
+    def _candidates(self, plat, machine, avx2, musl, version="2.6.7"):
         with patch.object(opencode_binary.sys, "platform", plat), \
                 patch.object(opencode_binary.platform, "machine", return_value=machine), \
                 patch.object(opencode_binary, "_supports_avx2", return_value=avx2), \
                 patch.object(opencode_binary, "_is_musl", return_value=musl):
-            return opencode_binary.candidate_packages()
+            return opencode_binary.candidate_packages(version)
 
     def test_linux_x64_avx2_glibc(self):
         got = self._candidates("linux", "x86_64", avx2=True, musl=False)
-        self.assertEqual(got[0], "opencode-linux-x64")
-        self.assertIn("opencode-linux-x64-baseline", got)
+        self.assertEqual(got[0], "@opencode/cli-linux-x64")
+        self.assertIn("@opencode/cli-linux-x64-baseline", got)
 
     def test_linux_x64_no_avx2_prefers_baseline(self):
         got = self._candidates("linux", "x86_64", avx2=False, musl=False)
-        self.assertEqual(got[0], "opencode-linux-x64-baseline")
+        self.assertEqual(got[0], "@opencode/cli-linux-x64-baseline")
 
     def test_linux_musl_prefers_musl(self):
         got = self._candidates("linux", "x86_64", avx2=True, musl=True)
-        self.assertEqual(got[0], "opencode-linux-x64-musl")
+        self.assertEqual(got[0], "@opencode/cli-linux-x64-musl")
 
     def test_linux_arm64(self):
         got = self._candidates("linux", "aarch64", avx2=False, musl=False)
-        self.assertEqual(got[0], "opencode-linux-arm64")
+        self.assertEqual(got[0], "@opencode/cli-linux-arm64")
 
     def test_darwin_arm64(self):
         got = self._candidates("darwin", "arm64", avx2=False, musl=False)
-        self.assertEqual(got, ["opencode-darwin-arm64"])
+        self.assertEqual(got, ["@opencode/cli-darwin-arm64"])
 
     def test_windows_x64_avx2(self):
         got = self._candidates("win32", "AMD64", avx2=True, musl=False)
-        self.assertEqual(got[0], "opencode-windows-x64")
+        self.assertEqual(got[0], "@opencode/cli-windows-x64")
+
+    def test_v1_versions_come_from_the_v1_packages(self):
+        got = self._candidates("linux", "x86_64", avx2=True, musl=False, version="1.18.23")
+        self.assertEqual(got[0], "opencode-linux-x64")
+        self.assertEqual(opencode_binary.npm_package("1.18.23"), "opencode-ai")
+        self.assertEqual(opencode_binary.npm_package("2.6.7"), "@opencode/cli")
+
+    def test_tarball_urls(self):
+        self.assertEqual(
+            opencode_binary._tarball_url("@opencode/cli-linux-x64", "2.6.7"),
+            "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.7.tgz")
+        self.assertEqual(
+            opencode_binary._tarball_url("opencode-linux-x64", "1.18.23"),
+            "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.23.tgz")
 
 
 class FindAndEnsureTests(unittest.TestCase):
@@ -214,51 +229,73 @@ class BackgroundInstallTests(unittest.TestCase):
             self.assertLessEqual(dl.call_count, 1)
 
 
+class HostBinaryTests(unittest.TestCase):
+    def setUp(self):
+        opencode_binary._major_cache.clear()
+        self.addCleanup(opencode_binary._major_cache.clear)
+
+    def _run(self, stdout, returncode=0):
+        return patch.object(opencode_binary.subprocess, "run",
+                            return_value=subprocess.CompletedProcess([], returncode, stdout=stdout))
+
+    def test_major_of_both_version_formats(self):
+        with self._run("1.18.23\n"):
+            self.assertEqual(opencode_binary.binary_major("/a/opencode"), 1)
+        with self._run("opencode v2.6.7\n"):
+            self.assertEqual(opencode_binary.binary_major("/b/opencode"), 2)
+
+    def test_a_binary_that_does_not_run_is_not_used(self):
+        with self._run("", returncode=1), \
+                patch.object(opencode_binary.shutil, "which", return_value="/a/opencode"):
+            self.assertIsNone(opencode_binary.find_host_binary())
+
+
 class ResolverPrecedenceTests(unittest.TestCase):
-    """opencode_process.resolve_opencode_argv order:
-    managed-present -> PATH -> managed-download -> npx -> None."""
+    """opencode_process.resolve_opencode_argv order: the user's own on PATH ->
+    managed (provisioned if needed) -> older managed -> npx -> None."""
 
     # resolve_opencode_argv returns str(Path), so the expected value has to be
     # spelled the same way: str(Path("/mgd/opencode")) is "/mgd/opencode" on
-    # POSIX and "\\mgd\\opencode" on Windows. Hard-coding the POSIX form made
-    # these two fail on Windows only, for no reason in the code under test.
+    # POSIX and "\\mgd\\opencode" on Windows.
     MANAGED = str(Path("/mgd/opencode"))
 
-    def test_managed_present_wins(self):
-        with patch.object(opencode_process.opencode_binary, "find_managed_binary",
-                          return_value=Path("/mgd/opencode")), \
-                patch.object(opencode_process.shutil, "which", return_value="/usr/bin/opencode"):
-            self.assertEqual(opencode_process.resolve_opencode_argv(), [self.MANAGED])
+    def _resolve(self, host=None, managed=None, older=None, npx=None, env=None):
+        clean = {opencode_binary.VERSION_ENV_VAR: "", opencode_binary.PREFER_MANAGED_ENV_VAR: ""}
+        binary = opencode_process.opencode_binary
+        with patch.dict(os.environ, {**clean, **(env or {})}), \
+                patch.object(binary, "find_host_binary", return_value=host), \
+                patch.object(binary, "ensure_managed_binary", return_value=managed) as ensure, \
+                patch.object(binary, "find_any_managed_binary", return_value=older), \
+                patch.object(opencode_process.shutil, "which", return_value=npx):
+            return opencode_process.resolve_opencode_argv(), ensure
 
-    def test_path_used_before_download(self):
-        with patch.object(opencode_process.opencode_binary, "find_managed_binary", return_value=None), \
-                patch.object(opencode_process.opencode_binary, "ensure_managed_binary") as ensure, \
-                patch.object(opencode_process.shutil, "which",
-                             side_effect=lambda n: "/usr/bin/opencode" if n == "opencode" else None):
-            self.assertEqual(opencode_process.resolve_opencode_argv(), ["/usr/bin/opencode"])
-            ensure.assert_not_called()
+    def test_the_users_own_opencode_wins_and_nothing_is_downloaded(self):
+        argv, ensure = self._resolve(host="/usr/bin/opencode", managed=Path("/mgd/opencode"))
+        self.assertEqual(argv, ["/usr/bin/opencode"])
+        ensure.assert_not_called()
+
+    def test_opt_out_or_a_named_version_uses_the_managed_one(self):
+        for env in ({opencode_binary.PREFER_MANAGED_ENV_VAR: "1"}, {opencode_binary.VERSION_ENV_VAR: "1.18.23"}):
+            argv, _ = self._resolve(host="/usr/bin/opencode", managed=Path("/mgd/opencode"), env=env)
+            self.assertEqual(argv, [self.MANAGED])
+
+    def test_opt_out_still_falls_back_to_the_users_own(self):
+        argv, _ = self._resolve(host="/usr/bin/opencode", env={opencode_binary.PREFER_MANAGED_ENV_VAR: "1"})
+        self.assertEqual(argv, ["/usr/bin/opencode"])
 
     def test_download_when_no_path(self):
-        with patch.object(opencode_process.opencode_binary, "find_managed_binary", return_value=None), \
-                patch.object(opencode_process.opencode_binary, "ensure_managed_binary",
-                             return_value=Path("/mgd/opencode")), \
-                patch.object(opencode_process.shutil, "which", return_value=None):
-            self.assertEqual(opencode_process.resolve_opencode_argv(), [self.MANAGED])
+        self.assertEqual(self._resolve(managed=Path("/mgd/opencode"))[0], [self.MANAGED])
+
+    def test_an_older_managed_binary_when_offline(self):
+        self.assertEqual(self._resolve(older=Path("/mgd/opencode"), npx="/usr/bin/npx")[0], [self.MANAGED])
 
     def test_npx_last_resort(self):
-        def which(name):
-            return "/usr/bin/npx" if name == "npx" else None
-        with patch.object(opencode_process.opencode_binary, "find_managed_binary", return_value=None), \
-                patch.object(opencode_process.opencode_binary, "ensure_managed_binary", return_value=None), \
-                patch.object(opencode_process.shutil, "which", side_effect=which):
-            self.assertEqual(opencode_process.resolve_opencode_argv(),
-                             ["/usr/bin/npx", "--yes", "opencode-ai@latest"])
+        self.assertEqual(
+            self._resolve(npx="/usr/bin/npx")[0],
+            ["/usr/bin/npx", "--yes", f"@opencode/cli@{opencode_binary.DEFAULT_OPENCODE_VERSION}"])
 
     def test_none_when_nothing_available(self):
-        with patch.object(opencode_process.opencode_binary, "find_managed_binary", return_value=None), \
-                patch.object(opencode_process.opencode_binary, "ensure_managed_binary", return_value=None), \
-                patch.object(opencode_process.shutil, "which", return_value=None):
-            self.assertIsNone(opencode_process.resolve_opencode_argv())
+        self.assertIsNone(self._resolve()[0])
 
 
 if __name__ == "__main__":

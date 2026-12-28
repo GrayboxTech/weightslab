@@ -195,8 +195,8 @@ Initializing the agent
 
 The agent needs a reachable OpenCode server before it can serve requests --
 OpenCode is the only supported backend. Nothing to install beyond WeightsLab
-itself: ``opencode-ai``'s bundled binary ships with the UI's dependencies, and
-the UI server (``weightslab/ui/server.py``) starts an ``opencode serve`` child
+itself: it uses the ``opencode`` on your ``PATH`` (v1 or v2) or downloads its
+own copy once, and the UI server (``weightslab/ui/server.py``) starts an ``opencode serve`` child
 process on first use, rooted at your experiment directory, tearing it down
 when the UI server exits.
 
@@ -210,7 +210,10 @@ one shared environment variable:
 If ``OPENCODE_URL`` is set and reachable, the UI server adopts it directly
 instead of spawning a child; the backend SDK agent reads the same variable
 (``agent.py``'s ``_load_config``), set it once and both sides talk to the one
-server, so a model you authenticate once is available everywhere.
+server, so a model you authenticate once is available everywhere. An OpenCode v2
+server asks for a password: set ``OPENCODE_SERVER_PASSWORD`` to the one it was
+started with.
+
 Which model gets used, and how the two sides agree
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -220,6 +223,10 @@ model picker, the OpenCode CLI, and the backend SDK agent -- and written by the
 picker (``PATCH /global/config``, ``global.config.update``) whenever you choose
 a model. Neither side has to know the other exists; they meet in that one
 field.
+
+OpenCode v2 can no longer be told its model over HTTP. There, the pick is kept in
+``~/.weightslab/opencode_state.json`` instead, and OpenCode's config is still
+followed when its ``model`` changes afterwards.
 
 The backend SDK agent resolves its model in this order:
 
