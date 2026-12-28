@@ -3253,6 +3253,13 @@ class DataService:
         except Exception as e:
             return f"Action: failed to save data state: {e}"
 
+    @staticmethod
+    def _describe_load(cm) -> str:
+        """What the checkpoint manager's last load left alone or could not read."""
+        describe = getattr(cm, "describe_last_load", None)
+        details = describe() if callable(describe) else ""
+        return details if isinstance(details, str) else ""
+
     def _agent_load_experiment(self, exp_hash) -> str:
         """Agent action: load and apply a full experiment state (model +
         weights + data + config) by its experiment hash, via the live
@@ -3267,9 +3274,10 @@ class DataService:
         exp_hash = str(exp_hash)
         try:
             ok = cm.load_state(exp_hash=exp_hash, load_config=True)
+            details = self._describe_load(cm)
             if ok:
-                return f"Action: loaded experiment state from {exp_hash[:16]} (model, weights, data, config)."
-            return f"Action: could not load experiment state {exp_hash[:16]} (hash not found?)."
+                return f"Action: loaded experiment state from {exp_hash[:16]} ({details or 'model, weights, data, config'})."
+            return f"Action: could not load experiment state {exp_hash[:16]} ({details or 'hash not found?'})."
         except Exception as e:
             return f"Action: failed to load experiment state {exp_hash[:16]}: {e}"
 
@@ -3308,9 +3316,13 @@ class DataService:
                 load_config=False, load_data=False,
                 target_step=target_step,
             )
+            details = self._describe_load(cm)
+            report = getattr(cm, "last_load_report", None)
+            if ok and isinstance(report, dict) and "weights" not in report["loaded"]:
+                ok = False   # the run or this session has no model
             if ok:
                 return f"Action: loaded model weights ({where}) from {exp_hash[:16]}."
-            return f"Action: could not load weights ({where}) from {exp_hash[:16]}."
+            return f"Action: could not load weights ({where}) from {exp_hash[:16]}" + (f": {details}." if details else ".")
         except Exception as e:
             return f"Action: failed to load weights ({where}) from {exp_hash[:16]}: {e}"
 

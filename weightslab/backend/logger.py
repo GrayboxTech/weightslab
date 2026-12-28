@@ -2767,7 +2767,7 @@ class LoggerQueue:
                     self._loss_shape_dirty_samples.pop(key)
         self._invalidate_qps_cache()
 
-    def merge_run_histories(self, keeper: str, absorbed) -> dict:
+    def merge_run_histories(self, keeper: str, absorbed, keep_origin: bool = True) -> dict:
         """Move the history of every *absorbed* run under *keeper*'s hash.
 
         All three tables, training points and evaluation markers alike. Each
@@ -2775,6 +2775,10 @@ class LoggerQueue:
         through later merges), so split_run_histories can undo this exactly.
         Atomic: on any failure nothing has moved. Returns ``{"rows": n,
         "evaluation_hashes": {old: new}}``.
+
+        ``keep_origin=False`` moves them for good, as if they had been logged
+        under *keeper*: for a hash that never was a run (see
+        CheckpointManager._adopt_early_history).
         """
         keeper = str(keeper or "")
         absorbed = [str(h) for h in dict.fromkeys(absorbed or []) if h and str(h) != keeper]
@@ -2782,6 +2786,8 @@ class LoggerQueue:
             return {"rows": 0, "evaluation_hashes": {}}
 
         with self._lock:
+            if not keep_origin:   # the hash in use until now: its last step may still be buffered
+                self._flush_current_step_buffer(add_to_queue=True)
             self._flush_stage()
             kept_evals = self._evaluation_hashes_of([keeper])
             next_n = max(kept_evals.values(), default=0) + 1
@@ -2796,7 +2802,8 @@ class LoggerQueue:
             self._conn.begin()
             try:
                 moved = self._rename_hashes(
-                    renames, "origin_hash = COALESCE(origin_hash, experiment_hash), experiment_hash = ?")
+                    renames, "origin_hash = COALESCE(origin_hash, experiment_hash), experiment_hash = ?"
+                    if keep_origin else "experiment_hash = ?")
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()

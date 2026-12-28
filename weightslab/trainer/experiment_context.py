@@ -77,6 +77,10 @@ class ExperimentContext:
                 model = get_model()
         except Exception:
             model = None
+        if model == None:  # noqa: E711
+            # An empty ledger Proxy: this script wraps no model. Services test
+            # `model is None`, which a Proxy never is.
+            model = None
 
         # resolve dataloaders (prefer explicit names 'train' / 'eval' / 'test' / 'train_loader' / 'test_loader')
         data_loaders = {}

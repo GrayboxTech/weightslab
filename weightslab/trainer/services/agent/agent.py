@@ -558,6 +558,8 @@ class DataManipulationAgent:
                         from weightslab.backend.ledgers import list_models, get_model
                         registered = list_models()
                         model = get_model(registered[0]) if registered else None
+                        if model == None:  # noqa: E711 -- an empty ledger Proxy: none wrapped
+                            model = None
                     except Exception:
                         registered = "<could not list>"
                     if model is None:
