@@ -34,16 +34,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from weightslab import opencode_binary
+from weightslab import opencode_api, opencode_binary
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -329,11 +328,17 @@ def free_port(preferred: int = 0) -> int:
     same port, not get bounced onto a random one. A port another process is
     actively LISTENing on still fails the bind, which is the case that
     genuinely needs the fallback.
+
+    On Windows, SO_REUSEADDR also lets the bind succeed on a port in use when
+    its listener set the flag too, as Python's HTTP servers do. The exclusive
+    flag is what gives the behaviour described above there.
     """
     if preferred > 0:
         try:
             with socket.socket() as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR), 1)
                 sock.bind(("127.0.0.1", preferred))
                 return preferred
         except OSError:
@@ -369,38 +374,58 @@ def pick_opencode_port() -> int:
 def resolve_opencode_argv() -> Optional[list]:
     """Locate a way to run OpenCode, in preference order.
 
-    1. A weightslab-managed binary already provisioned on this machine
-       (``opencode_binary``) -- what makes a clean ``pip install weightslab``
-       work with no Node and no manual OpenCode install.
-    2. An ``opencode`` the user already has on PATH (a global/dev install):
-       respected before we spend bandwidth provisioning our own.
-    3. Provisioning the managed binary now (a one-time ~180 MB fetch from the
-       npm registry, no Node required).
-    4. ``npx --yes`` as a last resort -- fetches into the npx cache on first
+    1. The ``opencode`` the user installed (on PATH), v1 or v2: it is the
+       version their config, plugins and logins were written for, and running
+       another major against that config can fail to parse it.
+       WEIGHTSLAB_OPENCODE_PREFER_MANAGED=1 skips this.
+    2. The weightslab-managed binary (``opencode_binary``), provisioned now if
+       needed (a one-time fetch from the npm registry, no Node required) --
+       what makes a clean ``pip install weightslab`` work on its own.
+    3. A managed binary of another version left by an earlier weightslab.
+    4. The user's own ``opencode`` after all, when 1 was skipped.
+    5. ``npx --yes`` as a last resort -- fetches into the npx cache on first
        use; deliberately not a global ``npm i -g`` (needs elevated perms and
        mutates the user's toolchain silently). Requires Node.
     """
-    managed = opencode_binary.find_managed_binary()
+    prefer_managed = opencode_binary.prefer_managed()
+    host = None if prefer_managed else opencode_binary.find_host_binary()
+    if host:
+        return [host]
+    managed = opencode_binary.ensure_managed_binary() or opencode_binary.find_any_managed_binary()
     if managed:
         return [str(managed)]
-    exe = shutil.which("opencode")
-    if exe:
-        return [exe]
-    managed = opencode_binary.ensure_managed_binary()
-    if managed:
-        return [str(managed)]
+    host = opencode_binary.find_host_binary() if prefer_managed else None
+    if host:
+        return [host]
     npx = shutil.which("npx")
     if npx:
-        return [npx, "--yes", "opencode-ai@latest"]
+        return [npx, "--yes", f"{opencode_binary.npm_package()}@{opencode_binary.pinned_version()}"]
     return None
 
 
+def spawn_env(argv: list, base_url: str) -> dict:
+    """Environment for ``opencode serve``. v2 always asks for a password and
+    makes up its own when given none, so give it one we know."""
+    env = os.environ.copy()
+    if len(argv) == 1:
+        major = opencode_binary.binary_major(argv[0])
+    else:  # npx: named by package
+        major = 2 if any(str(arg).startswith("@opencode/cli") for arg in argv) else None
+    if major is not None and major >= 2:
+        password = env.get(opencode_api.PASSWORD_ENV_VAR) or secrets.token_urlsafe(24)
+        env[opencode_api.PASSWORD_ENV_VAR] = password
+        opencode_api.remember_password(base_url, password)
+    return env
+
+
 def opencode_healthy(base_url: str, timeout: float = 1.5) -> bool:
-    try:
-        with urllib.request.urlopen(base_url.rstrip("/") + "/global/health", timeout=timeout) as resp:
-            return 200 <= int(resp.status) < 300
-    except Exception:
-        return False
+    """An OpenCode server, v1 or v2, answers there and lets us in."""
+    found = opencode_api.probe(base_url, timeout=timeout)
+    if found.version and not found.authorized:
+        _LOGGER.warning(
+            "OpenCode: the server at %s wants a password. Set %s to the one it "
+            "was started with to use it.", base_url, opencode_api.PASSWORD_ENV_VAR)
+    return found.ok
 
 
 def _cors_origin_variants(origin: Optional[str]) -> list:
@@ -494,7 +519,7 @@ def resolve_or_spawn_opencode(workspace_dir: str, origin: Optional[str] = None,
             "error": "Could not provision OpenCode: the managed binary download "
                      "failed (offline?) and no `opencode`/`npx` was found. Restore "
                      "network access, or install Node.js 20+ (provides npx), or "
-                     "`npm i -g opencode-ai`.",
+                     "`npm i -g @opencode/cli`.",
         }
 
     port = pick_opencode_port()
@@ -506,9 +531,10 @@ def resolve_or_spawn_opencode(workspace_dir: str, origin: Optional[str] = None,
     for value in cors:
         cmd += ["--cors", value]
 
+    base_url = f"http://127.0.0.1:{port}"
     try:
         process = subprocess.Popen(
-            cmd, cwd=workspace_dir,
+            cmd, cwd=workspace_dir, env=spawn_env(argv, base_url),
             # stdin too: a server never reads it, and inheriting the parent's
             # fails on Windows when that has none usable (a Jupyter kernel,
             # pythonw, a detached task) -- WinError 6 / 50 at spawn.
@@ -525,7 +551,6 @@ def resolve_or_spawn_opencode(workspace_dir: str, origin: Optional[str] = None,
     except Exception as exc:  # pragma: no cover - defensive
         return {"ok": False, "error": str(exc)}
 
-    base_url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
