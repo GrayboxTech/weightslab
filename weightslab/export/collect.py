@@ -17,6 +17,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from torch.utils.data import Subset
 
 from weightslab.data.sample_stats import SampleStats
 from weightslab.export.models import BoxAnnotation, ImageAnnotations, PolygonAnnotation
@@ -28,7 +29,7 @@ ORIGIN = SampleStats.Ex.ORIGIN.value
 TARGET = SampleStats.Ex.TARGET.value
 PREDICTION = SampleStats.Ex.PREDICTION.value
 
-_PATH_ATTR_CANDIDATES = ("image_paths", "img_files", "images", "imgs", "files", "samples")
+_PATH_ATTR_CANDIDATES = ("image_paths", "img_files", "im_files", "images", "imgs", "files", "samples")
 
 _warned_no_cv2 = False
 
@@ -150,9 +151,12 @@ def _resolve_dataset_for_origin(origin: Optional[str]):
         names = [origin] if origin else list_dataloaders()
         for name in names:
             loader = get_dataloader(name)
-            dataset = getattr(loader, "dataset", None)
-            if dataset is not None:
-                return dataset
+            # The tracked one knows which index a sample id is: ids run over
+            # all the loaders, so only the first one's are its indices.
+            for attr in ("tracked_dataset", "dataset"):
+                dataset = getattr(loader, attr, None)
+                if dataset is not None:
+                    return dataset
     except Exception:
         logger.debug("[export] Could not resolve dataset for origin=%r", origin, exc_info=True)
     return None
@@ -163,6 +167,8 @@ def _resolve_class_names(explicit, origin: Optional[str]):
         return explicit
     dataset = _resolve_dataset_for_origin(origin)
     class_names = getattr(dataset, "class_names", None) if dataset is not None else None
+    if not class_names and dataset is not None:
+        class_names = getattr(_user_dataset(dataset, 0)[0], "class_names", None)
     if not class_names:
         logger.debug(
             "[export] No class_names resolved (no override, no dataset.class_names "
@@ -183,10 +189,46 @@ def _positional_index(dataset, sample_id) -> int:
         return 0
 
 
+def _user_dataset(dataset, index: int):
+    """The user's own dataset behind WeightsLab's wrapper and any ``Subset``,
+    and *index* in it."""
+    for _ in range(8):
+        if isinstance(dataset, Subset):
+            dataset, index = dataset.dataset, int(dataset.indices[index])
+        elif getattr(dataset, "wrapped_dataset", None) is not None:
+            dataset = dataset.wrapped_dataset
+        else:
+            break
+    return dataset, index
+
+
+def _boxes_to_pixels(dataset, sample_id, boxes, width: int, height: int):
+    """*boxes* in pixels of the image file, as annotation tools want them.
+
+    A dataset that resizes / pads its images says how to undo it with
+    ``boxes_to_pixels(index, [[x1, y1, x2, y2], ...])`` (the Ultralytics
+    integration does). Otherwise boxes in [0, 1] -- what the studio draws --
+    are scaled to the image; larger values are pixels already."""
+    if not boxes:
+        return boxes
+    xyxy = [box[:4] for box in boxes]
+    if dataset is not None:
+        user_dataset, index = _user_dataset(dataset, _positional_index(dataset, sample_id))
+        convert = getattr(user_dataset, "boxes_to_pixels", None)
+        if callable(convert):
+            try:
+                return [(*map(float, new), box[4]) for new, box in zip(convert(index, xyxy), boxes)]
+            except Exception:
+                logger.debug("[export] boxes_to_pixels failed for %s", sample_id, exc_info=True)
+    if width > 0 and height > 0 and max(max(box) for box in xyxy) <= 1.5:
+        return [(x1 * width, y1 * height, x2 * width, y2 * height, cls) for x1, y1, x2, y2, cls in boxes]
+    return boxes
+
+
 def _resolve_image_path(dataset, sample_id) -> Optional[str]:
     if dataset is None:
         return None
-    idx = _positional_index(dataset, sample_id)
+    dataset, idx = _user_dataset(dataset, _positional_index(dataset, sample_id))
     for attr in _PATH_ATTR_CANDIDATES:
         seq = getattr(dataset, attr, None)
         if seq is None:
@@ -299,15 +341,14 @@ def collect_image_annotations(
         path = _resolve_image_path(dataset, sample_id)
         filename = os.path.basename(path) if path else f"sample_{sample_id}{image_extension}"
 
-        boxes: List[BoxAnnotation] = []
+        raw_boxes: List[tuple] = []
         polygons: List[PolygonAnnotation] = []
         mask_arr: Optional[np.ndarray] = None
 
         for cell in group[value_col]:
             if cell is None:
                 continue
-            for x1, y1, x2, y2, cls_id in _boxes_from_cell(cell):
-                boxes.append(BoxAnnotation(x1, y1, x2, y2, _label_for_class(cls_id, resolved_class_names)))
+            raw_boxes.extend(_boxes_from_cell(cell))
 
             try:
                 arr = np.asanyarray(cell)
@@ -318,6 +359,10 @@ def collect_image_annotations(
                 polygons.extend(_polygons_from_mask_cell(arr, resolved_class_names))
 
         width, height = _resolve_image_dims(path, mask_arr, default_image_size)
+        boxes = [
+            BoxAnnotation(x1, y1, x2, y2, _label_for_class(cls_id, resolved_class_names))
+            for x1, y1, x2, y2, cls_id in _boxes_to_pixels(dataset, sample_id, raw_boxes, width, height)
+        ]
         images.append(ImageAnnotations(
             sample_id=str(sample_id),
             filename=filename,

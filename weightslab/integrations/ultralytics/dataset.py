@@ -51,10 +51,8 @@ class WLAwareDataset(YOLODataset):
     def __getitem__(self, idx):
         return self.get_items(idx, include_metadata=True, include_labels=True, include_images=True)
 
-    def fast_get_label(self, i):
-        """No-image-decode label access for WL ledger init.
-
-        PIL fallback when `lab["shape"]` is missing (memoized for next call)."""
+    def _letterbox(self, i):
+        """`(width, height, left, top)` of image *i* inside the square it is trained in."""
         lab = self.labels[i]
         shp = lab.get("shape")
         if shp is None:
@@ -67,7 +65,25 @@ class WLAwareDataset(YOLODataset):
         new = self.imgsz
         r = min(new / h0, new / w0)
         nw, nh = round(w0 * r), round(h0 * r)
-        padw, padh = (new - nw) / 2, (new - nh) / 2
+        return nw, nh, (new - nw) / 2, (new - nh) / 2
+
+    def boxes_to_pixels(self, i, boxes):
+        """The studio's boxes ([0, 1] of the letterboxed square) in pixels of
+        the image file: what an annotation export needs."""
+        nw, nh, padw, padh = self._letterbox(i)
+        h0, w0 = self.labels[i]["shape"]
+        xyxy = np.asarray(boxes, dtype=np.float64).reshape(-1, 4) * self.imgsz
+        xyxy[:, [0, 2]] = ((xyxy[:, [0, 2]] - padw) * w0 / nw).clip(0, w0)
+        xyxy[:, [1, 3]] = ((xyxy[:, [1, 3]] - padh) * h0 / nh).clip(0, h0)
+        return xyxy
+
+    def fast_get_label(self, i):
+        """No-image-decode label access for WL ledger init.
+
+        PIL fallback when `lab["shape"]` is missing (memoized for next call)."""
+        lab = self.labels[i]
+        nw, nh, padw, padh = self._letterbox(i)
+        new = self.imgsz
         xyxy = xywhn2xyxy(lab["bboxes"], w=nw, h=nh, padw=padw, padh=padh) / float(new)
         target = _to_six_col(xyxy, lab["cls"])
         return None, str(i), target, {"img_path": lab["im_file"], "cls": lab["cls"]}

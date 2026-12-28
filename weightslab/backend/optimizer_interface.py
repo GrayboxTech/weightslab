@@ -146,7 +146,20 @@ class OptimizerInterface:
         return self.optimizer.state_dict()
 
     def load_state_dict(self, state_dict):
-        return self.optimizer.load_state_dict(state_dict)
+        # The state of another kind of optimizer must leave this one as it was.
+        # torch swaps the param groups' settings in without checking them, and
+        # may fail only after that: an AdamW given SGD's state then dies at its
+        # next step() on the missing 'betas'.
+        previous = self.optimizer.state_dict()
+        kind = type(self.optimizer).__name__
+        try:
+            self.optimizer.load_state_dict(state_dict)
+            missing = {k for g in self.optimizer.param_groups for k in self.optimizer.defaults if k not in g}
+            if missing:
+                raise ValueError(f"no {', '.join(sorted(missing))}")
+        except Exception as e:
+            self.optimizer.load_state_dict(previous)
+            raise ValueError(f"not the state of this {kind} ({type(e).__name__}: {e})") from e
 
     def get_lr(self):
         return [g.get('lr') for g in self.optimizer.param_groups]

@@ -233,9 +233,27 @@ def _inputs_from_batch(batch, inner: Optional[nn.Module]):
         return fn(batch)
     if isinstance(batch, (tuple, list)):
         return batch[0] if batch else batch
+    if isinstance(batch, Mapping) and isinstance(batch.get("img"), th.Tensor) and _is_ultralytics(inner):
+        return _ultralytics_images(batch["img"], inner)
     if isinstance(batch, Mapping):
         return {k: v for k, v in batch.items() if str(k).lower() not in _LABEL_KEYS}
     return batch
+
+
+def _is_ultralytics(inner: Optional[nn.Module]) -> bool:
+    return any(c.__module__.split(".")[0] == "ultralytics" for c in type(inner).__mro__)
+
+
+def _ultralytics_images(images: th.Tensor, inner: nn.Module) -> th.Tensor:
+    """The images of an Ultralytics batch, as its trainer hands them to the model.
+
+    Calling a YOLO model with the batch dict itself computes the training loss,
+    and its images are still uint8 there: the trainer divides them by 255
+    outside of the dataset."""
+    param = next((p for p in inner.parameters() if p.dtype.is_floating_point), None)
+    if not images.dtype.is_floating_point:
+        images = images.float() / 255
+    return images if param is None else images.to(param.dtype)
 
 
 def _call_model(model, inputs):
