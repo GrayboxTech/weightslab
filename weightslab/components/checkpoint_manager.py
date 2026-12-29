@@ -1270,20 +1270,16 @@ class CheckpointManager:
         if not new_name:
             return False
 
-        manifest = self._load_manifest()
-        experiments = manifest.get('experiments', {})
-        if exp_hash not in experiments:
+        if not self._edit_run(exp_hash, experiment_name=new_name):
             return False
-
-        experiments[exp_hash]['experiment_name'] = new_name
-        self._write_manifest(manifest)
 
         if exp_hash == self.current_exp_hash:
             try:
                 hp_name = ledgers.resolve_hp_name()
                 ledgers.set_hyperparam('experiment_name', new_name, name=hp_name)
                 updated_hp = self.get_HP_snapshot()
-                if updated_hp:
+                # A loaded run of another root keeps its config there.
+                if updated_hp and not self.is_of_another_root(exp_hash):
                     self.save_config(updated_hp)
             except Exception as e:
                 logger.warning(
@@ -1298,12 +1294,17 @@ class CheckpointManager:
         Manifest-only (not part of the experiment hash or the HP config
         snapshot); works identically for the current or a historical run.
         """
-        manifest = self._load_manifest()
-        experiments = manifest.get('experiments', {})
-        if exp_hash not in experiments:
+        return self._edit_run(exp_hash, notes=notes or '')
+
+    def _edit_run(self, exp_hash: str, **fields) -> bool:
+        """Set *fields* of a run's manifest entry, in the root it belongs to.
+        False when no discovered root has it, or for a viewer over that root."""
+        manifests = self._load_manifests()
+        root = self._run_owners(manifests).get(exp_hash)
+        if root is None or (self.read_only and root != self.root_log_dir):
             return False
-        experiments[exp_hash]['notes'] = notes or ''
-        self._write_manifest(manifest)
+        manifests[root]['experiments'][exp_hash].update(fields)
+        self._write_manifest(manifests[root], root)
         return True
 
     # ------------------------------------------------------------------

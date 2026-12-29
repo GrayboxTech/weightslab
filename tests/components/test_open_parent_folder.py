@@ -214,6 +214,47 @@ class TestMergeRunsOfSeveralFolders(OpenParentFolderTestCase):
         self.assertEqual(self.curves(), curves)
 
 
+class TestNameRunsOfSeveralFolders(OpenParentFolderTestCase):
+    def name(self, s, exp_hash, name, notes):
+        s.context.ensure_components(force=True)
+        renamed = s.service.RenameExperimentRun(pb2.RenameExperimentRunRequest(
+            experiment_hash=exp_hash, new_name=name), _Rpc())
+        noted = s.service.SetExperimentRunNotes(pb2.SetExperimentRunNotesRequest(
+            experiment_hash=exp_hash, notes=notes), _Rpc())
+        return renamed.success, noted.success
+
+    def named(self, s):
+        return {h: (run.experiment_name, run.notes) for h, run in s.runs().items()}
+
+    def test_a_run_of_any_folder_can_be_renamed_and_noted(self):
+        a1, = self.write("a", 0.1)
+        b1, = self.write("b", 0.2)
+        s = self.open()
+        self.assertEqual(s.manager.root_log_dir.name, "b")
+        before = self.named(s)
+
+        self.assertEqual(self.name(s, a1, "baseline", "keep this one"), (True, True))
+        self.assertEqual(self.name(s, "0" * 24, "x", "y"), (False, False))
+
+        expected = {a1: ("baseline", "keep this one"), b1: before[b1]}
+        self.assertEqual(self.named(s), expected)
+        self.assertEqual(self.named(self.open()), expected)
+        self.assertEqual(self.named(self.open("a")), {a1: expected[a1]})
+
+    def test_renaming_the_loaded_run_of_another_folder_writes_only_there(self):
+        a1, = self.write("a", 0.1)
+        self.write("b", 0.2)
+        s = self.open()
+        self.assertTrue(s.restore(a1).success)
+        saved = self.exp / "b" / "checkpoints"
+        configs, manifest = sorted(saved.glob("HP/*")), (saved / "manifest.yaml").read_text()
+
+        self.assertEqual(self.name(s, a1, "baseline", "loaded"), (True, True))
+
+        self.assertEqual(self.named(s)[a1], ("baseline", "loaded"))
+        self.assertEqual((sorted(saved.glob("HP/*")), (saved / "manifest.yaml").read_text()), (configs, manifest))
+
+
 class TestSampleStateOfTheOpenedRun(OpenParentFolderTestCase):
     def saved(self, folder):
         """What the folder's own data store holds, read as another process would."""
@@ -230,7 +271,7 @@ class TestSampleStateOfTheOpenedRun(OpenParentFolderTestCase):
 
         self.open()
         self.assertEqual(self.sample_state(), self.state_of["b"])
-        self.assertEqual([p.parent.parent.parent.name for p in self.exp.rglob("data.h5")], ["a", "b"])
+        self.assertEqual(sorted(p.parent.parent.parent.name for p in self.exp.rglob("data.h5")), ["a", "b"])
 
     def test_showing_a_run_of_another_folder_overwrites_nothing(self):
         self.write("a", 0.1)
