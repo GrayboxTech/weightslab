@@ -9,7 +9,7 @@ from typing import Any, Optional
 from enum import Enum
 from threading import Event
 
-from weightslab.backend.ledgers import get_hyperparams, set_hyperparam, resolve_hp_name, get_checkpoint_manager, register_checkpoint_manager, get_model, get_dataloader, list_models, list_dataloaders, list_hyperparams, Proxy
+from weightslab.backend.ledgers import get_hyperparams, set_hyperparam, resolve_hp_name, get_checkpoint_manager, register_checkpoint_manager, get_dataframe, get_model, get_dataloader, list_models, list_dataloaders, list_hyperparams, Proxy
 from weightslab.components.tracking import TrackingMode
 from weightslab.watchdog.lock_monitor import MonitoredRLock
 
@@ -190,6 +190,9 @@ class PauseController:
         # Then resume execution
         if self.checkpoint_manager == None or self._is_hash_computed() or force:
             logger.info('Resuming training now...')
+            dfm = get_dataframe()
+            if getattr(dfm, 'store_held', False) is True:   # a run of another folder was loaded
+                dfm.release_store(rewrite=True)
             self._resume()
             logger.info(f'Hashes by module on resume: {hash_by_module}')
             logger.info(f'\nTraining resumed as modules hashes have been computed: {hash_by_module}.')

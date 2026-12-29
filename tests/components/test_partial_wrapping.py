@@ -71,14 +71,15 @@ class _Points(torch.utils.data.Dataset):
 class Session:
     """What one training script does: wrap *wraps*, train, and answer the Studio."""
 
-    def __init__(self, root, wraps, lr=0.1, serve_first=False):
+    def __init__(self, root, wraps, lr=0.1, serve_first=False, **settings):
         end_session()
         self.root, self.wraps = Path(root), wraps
         self.context = ExperimentContext()
         torch.manual_seed(0)
         if 'h' in wraps:
             self.hp = wl.watch_or_edit(
-                {"root_log_dir": str(root), "optimizer": {"lr": lr}, "experiment_dump_to_train_steps_ratio": 5},
+                {"root_log_dir": str(root), "optimizer": {"lr": lr}, "experiment_dump_to_train_steps_ratio": 5,
+                 **settings},
                 flag="hyperparameters")
         if serve_first:
             # The Studio polls the hash and the resource monitor logs, before the

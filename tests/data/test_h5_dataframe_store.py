@@ -43,6 +43,20 @@ class TestH5DataFrameStore(unittest.TestCase):
         self.assertIsNotNone(results[0], "backup copy failed (store still open while copying?)")
         self.assertEqual(len(self.store.load("train")), 4)
 
+    def test_a_text_longer_than_its_column_is_not_cut(self):
+        """The first write sizes the column ("nan" before any prediction). An
+        in-place update used to cut what came later to that size: "[[0", which
+        reads back as no prediction."""
+        rows = pd.MultiIndex.from_tuples([("0", 0), ("1", 0)], names=["sample_id", "annotation_id"])
+        self.store.upsert("train", pd.DataFrame({"prediction": [None, None], "loss": [0.5, 0.7]}, index=rows))
+        boxes = np.array([[0.25, 0.5, 0.75, 1.0, 1.0, 0.875]], dtype=np.float32)
+
+        self.store.upsert("train", pd.DataFrame({"prediction": [boxes, None], "loss": [0.4, 0.6]}, index=rows))
+
+        loaded = H5DataFrameStore(self.h5_path).load("train").set_index("sample_id")
+        np.testing.assert_allclose(np.asarray(loaded.loc["0", "prediction"], dtype=np.float32), boxes)
+        self.assertEqual([round(float(v), 3) for v in loaded["loss"]], [0.4, 0.6])
+
     def test_upsert_and_load_all(self):
         """Original test: single-level index backward compatibility."""
         train_df = pd.DataFrame(

@@ -691,6 +691,21 @@ class DataLoaderInterface:
             if not checkpoint_data.get('loaded_components'):
                 return
 
+            # The last session ended on a run of another folder: its weights are
+            # loaded, so its per-sample stats are too, instead of this folder's
+            # (see CheckpointManager.load_state). Only this split's: the others
+            # are not registered yet. A viewer loads them in load_experiment().
+            other_root = getattr(checkpoint_manager, 'is_of_another_root', None)
+            if (checkpoint_data.get('data_store') is not None and callable(other_root) and other_root(latest_hash)
+                    and not getattr(checkpoint_manager, 'read_only', False)):
+                try:
+                    dfm = get_dataframe()
+                    dfm.hold_store()
+                    dfm.import_from_store(checkpoint_data['data_store'], arrays=checkpoint_data.get('data_arrays'),
+                                          origins=[str(self.tracked_dataset._dataset_split)])
+                except Exception as e:
+                    logger.warning(f"Failed to load the run's per-sample stats: {e}")
+
             # Apply data snapshot to dataframe if loaded
             if 'data' in checkpoint_data['loaded_components']:
                 try:
@@ -699,9 +714,9 @@ class DataLoaderInterface:
 
                     if snapshot_df is not None and not snapshot_df.empty:
                         dfm = get_dataframe()
-                        if dfm != None and hasattr(dfm, 'upsert_df'):
-                            dfm.upsert_df(snapshot_df, force_flush=True)
-                            logger.info(f"Applied data snapshot from checkpoint ({len(snapshot_df)} rows)")
+                        if dfm != None and hasattr(dfm, 'apply_snapshot'):
+                            rows = dfm.apply_snapshot(snapshot_df)
+                            logger.info(f"Applied data snapshot from checkpoint ({rows} of {len(snapshot_df)} rows)")
                         else:
                             logger.warning("Data snapshot loaded from checkpoint but dataframe manager is not available; cannot apply snapshot")
                 except Exception as e:

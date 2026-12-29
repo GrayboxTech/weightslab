@@ -150,6 +150,21 @@ _REGISTERED_SIGNALS = {}
 _REACTIVE_FIRED = {}   # signal_name -> step it last fired at (per-step dedup)
 
 
+def _adopted_root_log_dir(configured):
+    """The experiment folder a session on ``root_log_dir`` works in: when that
+    is a folder holding experiment folders, the one its checkpoint manager
+    adopted. The per-sample state (last signal values, predictions) is there
+    too; next to the parent folder, a new and empty store was opened."""
+    manager = get_checkpoint_manager()
+    try:
+        opened = {manager.given_root_log_dir, *manager.discovered_root_dirs}
+        if os.path.abspath(str(configured)) in map(str, opened):
+            return str(manager.root_log_dir)
+    except Exception:   # no manager yet
+        pass
+    return configured
+
+
 def _gather_inputs_fresh(lg, inputs, ids, step, fresh_cache=None):
     """``{name: (B,) array}`` if every input has a value at *step* for every id,
     else ``None`` (value AT step, not latest — a lagging worker still gathers it).
@@ -1391,7 +1406,7 @@ def watch_or_edit(obj: Callable, obj_name: str = None, flag: str = None, **kwarg
                     if get_viewer_workspace():
                         kwargs['root_log_dir'] = get_viewer_workspace()
                     elif isinstance(hp_dict, dict) and 'root_log_dir' in hp_dict:
-                        kwargs['root_log_dir'] = hp_dict['root_log_dir']
+                        kwargs['root_log_dir'] = _adopted_root_log_dir(hp_dict['root_log_dir'])
 
                     # Update kwargs with relevant hyperparameters
                     kwargs.update(

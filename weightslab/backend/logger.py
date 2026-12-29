@@ -328,6 +328,9 @@ class LoggerQueue:
                 self.chkpt_manager._merge_sibling_logger_histories()
             except Exception as exc:
                 logger.warning(f"[LoggerQueue] Failed to merge multi-root sibling logger histories: {exc}")
+        sync_merges = getattr(self.chkpt_manager, "_sync_merged_history", None)
+        if callable(sync_merges):
+            sync_merges()
 
         self._start_background_flush()
 
@@ -715,6 +718,11 @@ class LoggerQueue:
         chains from different roots never collide, and nothing already in
         this logger is touched. A no-op (returns False) if the path doesn't
         exist, is this same database, or the merge fails outright.
+
+        The rows are kept in this logger's own database, so the next session
+        finds them there already: only the rows it lacks are added. A row is
+        recognised by the run it was logged by, not the run it is shown under,
+        so one moved by a run merge is not brought back under its old hash.
         """
         if not other_db_path:
             return False
@@ -764,7 +772,13 @@ class LoggerQueue:
                         # lacks the later columns (or holds them in another
                         # order, as ALTER-added columns land at the end), so a
                         # positional SELECT * would fail or misalign them.
-                        self._conn.execute(f"INSERT INTO {tbl} BY NAME SELECT * FROM incoming.{tbl}")
+                        self._conn.execute(
+                            f"INSERT INTO {tbl} BY NAME SELECT * FROM incoming.{tbl} AS new "
+                            f"WHERE NOT EXISTS (SELECT 1 FROM {tbl} AS held "
+                            "WHERE held.seq = new.seq AND held.step = new.step "
+                            "AND held.metric_name = new.metric_name "
+                            "AND COALESCE(held.origin_hash, held.experiment_hash, '') = "
+                            f"{self._logged_by_sql('new', f'incoming.{tbl}')})")
                         copied_any = True
                     except Exception as exc:
                         # Table may be missing in an older-schema sibling DB;
@@ -785,6 +799,13 @@ class LoggerQueue:
                 self._restore_runtime_state_from_db()
                 logger.info(f"[LoggerQueue] Merged signal history from {other_db_path}")
             return copied_any
+
+    def _logged_by_sql(self, alias: str, table: str) -> str:
+        """SQL for the hash a row of *table* was logged under, whatever run it
+        was merged into since. A file from an older version has no origin_hash."""
+        columns = {c[0] for c in self._conn.execute(f"DESCRIBE {table}").fetchall()}
+        origin = f"{alias}.origin_hash, " if "origin_hash" in columns else ""
+        return f"COALESCE({origin}{alias}.experiment_hash, '')"
 
     def _restore_runtime_state_from_db(self) -> None:
         """Repopulate seq counter and graph names from an existing (file) DB."""
@@ -2723,16 +2744,21 @@ class LoggerQueue:
         note = str(note or "").strip()
         if not exp_hash or not note:
             return 0
+        return self._remove_point_note_lines(exp_hash, note, lambda line: line.strip() == note)
+
+    def _remove_point_note_lines(self, exp_hash: str, text: str, drop) -> int:
+        """Take the lines *drop* accepts out of *exp_hash*'s point notes that
+        contain *text*. Returns how many points changed."""
         with self._lock:
             self._flush_stage()
             rows = self._conn.execute(
                 "SELECT DISTINCT metric_name, step, point_note FROM signals "
                 "WHERE experiment_hash = ? AND contains(point_note, ?)",
-                [str(exp_hash), note],
+                [str(exp_hash), text],
             ).fetchall()
             changed = 0
             for metric_name, step, current in rows:
-                kept = "\n".join(line for line in str(current).split("\n") if line.strip() != note)
+                kept = "\n".join(line for line in str(current).split("\n") if not drop(line))
                 if kept == current:
                     continue
                 self._conn.execute(
@@ -2813,6 +2839,24 @@ class LoggerQueue:
         logger.info(f"[LoggerQueue] Merged {absorbed} into {keeper} ({moved} rows, "
                     f"{len(eval_renames)} evaluation(s) renumbered)")
         return {"rows": moved, "evaluation_hashes": eval_renames}
+
+    def merged_histories(self) -> dict:
+        """``{kept hash: {hashes whose rows were moved under it}}``."""
+        with self._lock:
+            self._flush_stage()
+            found = defaultdict(set)
+            for tbl in self._HISTORY_TABLES:
+                for kept, origin in self._conn.execute(
+                    f"SELECT DISTINCT experiment_hash, origin_hash FROM {tbl} WHERE origin_hash IS NOT NULL"
+                ).fetchall():
+                    found[kept].add(origin)
+        return dict(found)
+
+    def remove_merge_notes(self, exp_hash: str) -> int:
+        """Take off *exp_hash*'s curves every note saying which run continues it."""
+        return self._remove_point_note_lines(
+            exp_hash, "Merged: run ",
+            lambda line: line.startswith("Merged: run ") and exp_hash in line.split(" continues as ")[0])
 
     def split_run_histories(self, keeper: str, members) -> dict:
         """Undo merge_run_histories: give every *members* row back its own hash.

@@ -173,6 +173,12 @@ panel), tick the runs and click **Merge selected**. A merged run shows a
   undo the merge, removes the merge notes, and leaves any note you wrote
   yourself. Splitting a run built from several merges gives back every
   original run.
+- **Runs of several folders.** With ``root_log_dir`` set to a folder holding
+  several experiments (see `Multi-root experiments`_), any of their runs can be
+  merged, also with one of another folder. The merge is written in the manifests
+  of the folders concerned, so it shows wherever they are opened next. A folder
+  opened alone lists its own runs again when the run they were merged into is in
+  another one; splitting such a run needs the folder holding both.
 - **Loading weights at a step** of a merged run loads them from the run that
   trained that step: ``load_state(merged_hash, target_step=s)`` resolves the
   owner with ``resolve_run_for_step``.
@@ -329,6 +335,11 @@ is not). Given what it finds:
   hyperparameters, and data state are loaded, and any further training
   writes new checkpoints there too. It's exactly as if you had pointed
   ``root_log_dir`` at that sub-directory directly.
+
+The per-sample state (last signal values, predictions, tags) is the adopted
+root's as well. Loading a run of another root shows that run's instead, and
+saves nothing until training resumes, so neither root's own state is changed by
+looking at the other.
 
 Regardless of how many roots are found, **signal-history curves are merged
 from every one of them** into the active logger, so training curves read as

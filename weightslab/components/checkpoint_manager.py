@@ -303,6 +303,7 @@ class CheckpointManager:
         # stays in memory, see _bind_logger_to_disk).
         if self.is_multi_root or self.read_only:
             self._merge_sibling_logger_histories()
+        self._sync_merged_history()
 
         if self.read_only:
             # Nothing is registered yet (no data, no model): the experiment's
@@ -747,11 +748,49 @@ class CheckpointManager:
         self._update_manifest(exp_hash)
 
     @_writes()
-    def _write_manifest(self, manifest: Dict[str, Any]) -> None:
-        """Persist a manifest dict to disk (shared by the run-metadata setters below)."""
-        self.manifest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.manifest_file, 'w') as f:
+    def _write_manifest(self, manifest: Dict[str, Any], root: Optional[Path] = None) -> None:
+        """Persist a manifest dict to disk (shared by the run-metadata setters
+        below): this root's, or the one of another discovered *root*."""
+        path = self.manifest_file if root in (None, self.root_log_dir) else root / "checkpoints" / "manifest.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'w') as f:
             yaml.dump(manifest, f, default_flow_style=False, sort_keys=False)
+
+    def _load_manifests(self) -> Dict[Path, Dict[str, Any]]:
+        """The manifest of every discovered root: the effective one first, then
+        the most recently updated. A run several roots list belongs to the first
+        (as in :meth:`_locate_experiment`)."""
+        manifests = {self.root_log_dir: self._load_manifest()}
+        siblings = [d for d in self.discovered_root_dirs if d != self.root_log_dir]
+        for root in sorted(siblings, key=lambda d: (self._read_root_manifest_timestamp(d), str(d)), reverse=True):
+            try:
+                with open(root / "checkpoints" / "manifest.yaml", 'r') as f:
+                    manifests[root] = yaml.safe_load(f) or {}
+            except Exception as e:
+                logger.debug(f"Skipping unreadable manifest under sibling root {root}: {e}")
+        return manifests
+
+    @staticmethod
+    def _run_owners(manifests: Dict[Path, Dict[str, Any]]) -> Dict[str, Path]:
+        """``{run hash: the root it belongs to}``."""
+        owners: Dict[str, Path] = {}
+        for root, manifest in manifests.items():
+            for h in manifest.get('experiments') or {}:
+                owners.setdefault(h, root)
+        return owners
+
+    def _write_manifests(self, manifests: Dict[Path, Dict[str, Any]]) -> None:
+        """Write several roots' manifests, or none of them."""
+        paths = [root / "checkpoints" / "manifest.yaml" for root in manifests]
+        before = {p: p.read_bytes() if p.exists() else None for p in paths}
+        try:
+            for root, manifest in manifests.items():
+                self._write_manifest(manifest, root)
+        except Exception:
+            for path, content in before.items():
+                if content is not None:
+                    path.write_bytes(content)
+            raise
 
     @_writes()
     def _update_manifest(self, exp_hash: str):
@@ -1127,16 +1166,18 @@ class CheckpointManager:
 
         # A run merged into another is listed as part of that run (its
         # ``merged_from``), not on its own -- unless it is loaded again, in
-        # which case it is logging as itself and must stay reachable.
+        # which case it is logging as itself and must stay reachable, or that
+        # run is in another folder, which is not open here.
+        owners = self._run_owners(self._load_manifests())
         runs = [
             {'hash': h, **info, 'root': str(self.root_log_dir), 'is_current': h == self.current_exp_hash}
             for h, info in experiments.items()
-            if not info.get('merged_into') or h == self.current_exp_hash
+            if info.get('merged_into') not in owners or h == self.current_exp_hash
         ]
 
         # Multi-root: the other discovered roots' runs can be restored too
-        # (see _locate_experiment), so list them. Their manifests are only read;
-        # a run without a name is shown under its root's folder name.
+        # (see _locate_experiment), so list them. Nothing is backfilled in their
+        # manifests: a run without a name is shown under its root's folder name.
         listed = set(experiments)
         for root in self.discovered_root_dirs:
             if root == self.root_log_dir:
@@ -1148,7 +1189,7 @@ class CheckpointManager:
                 logger.debug(f"Skipping unreadable manifest under sibling root {root}: {e}")
                 continue
             for h, info in (sibling.get('experiments') or {}).items():
-                if h in listed or info.get('merged_into'):
+                if h in listed or (info.get('merged_into') in owners and h != self.current_exp_hash):
                     continue
                 listed.add(h)
                 runs.append({'hash': h, **info, 'experiment_name': info.get('experiment_name') or root.name,
@@ -1278,6 +1319,13 @@ class CheckpointManager:
     # ``merged_from``: ``[{hash, experiment_name, first_step, last_step,
     # merge_note, merged_at}]`` plus ``merge_own_first_step``, which is what
     # the UI draws the dashed bridge over a gap from.
+    #
+    # With several folders open, a run of any of them can be merged. Each run
+    # stays described by its own folder's manifest (a member of another folder
+    # than the kept run's names it: ``root``), while the rows are moved in this
+    # session's history only: the other folders' databases may be in use by a
+    # training. _sync_merged_history redoes, in whichever database is opened
+    # next, what the manifests say.
 
     # Signals of the machine, not of the training (the resource monitor's
     # resource/cpu/*, resource/memory/*, ...). They are sampled on a timer at
@@ -1334,12 +1382,23 @@ class CheckpointManager:
                 gaps.append((int(prev_last), int(nxt[1])))
         return gaps
 
+    def is_of_another_root(self, exp_hash: Optional[str]) -> bool:
+        """Whether run *exp_hash* belongs to another discovered root than the
+        one this session works in."""
+        located = self._locate_experiment(exp_hash) if exp_hash else None
+        return located is not None and located[0] != self.checkpoints_dir
+
+    def _run_info(self, exp_hash: str) -> Dict[str, Any]:
+        """The manifest entry of a run, whichever discovered root it is in."""
+        located = self._locate_experiment(exp_hash)
+        return ((located[1].get('experiments') or {}).get(exp_hash) or {}) if located else {}
+
     def run_merge_segments(self, exp_hash: str, info: Optional[Dict[str, Any]] = None) -> List[tuple]:
         """``[(hash, first_step, last_step)]`` of a merged run from its manifest
         entry, oldest first; the run's own, still-growing segment comes last
         with ``last_step`` -1. Empty for a run that was never merged."""
         if info is None:
-            info = (self._load_manifest().get('experiments') or {}).get(exp_hash) or {}
+            info = self._run_info(exp_hash)
         members = info.get('merged_from') or []
         if not members:
             return []
@@ -1359,8 +1418,7 @@ class CheckpointManager:
         """
         if step is None or not exp_hash:
             return exp_hash
-        info = (self._load_manifest().get('experiments') or {}).get(exp_hash) or {}
-        segments = self.run_merge_segments(exp_hash, info)
+        segments = self.run_merge_segments(exp_hash)
         if not segments:
             return exp_hash
         step = int(step)
@@ -1518,6 +1576,46 @@ class CheckpointManager:
             return None
         return signal_logger
 
+    def _sync_merged_history(self) -> None:
+        """Make the curves follow the merges the manifests record.
+
+        A merge or a split moves rows in the database open at that moment. The
+        same runs' rows are also in the database of each run's own folder, and
+        in that of any folder that was opened together with it: brought up to
+        date here, when one of them is opened."""
+        signal_logger = self._history_logger()
+        if signal_logger is None or not hasattr(signal_logger, 'merged_histories'):
+            return
+        try:
+            manifests = self._load_manifests()
+            runs = {h: manifests[root]['experiments'][h] or {} for h, root in self._run_owners(manifests).items()}
+            for keeper, members in signal_logger.merged_histories().items():
+                # Also when the kept run's folder is not open: without it, its
+                # members are runs of their own here (see list_runs).
+                split = [h for h in members if h in runs
+                         and (runs[h].get('merged_into') != keeper or keeper not in runs)]
+                if split:
+                    signal_logger.split_run_histories(keeper, split)
+                    for h in split:
+                        signal_logger.remove_merge_notes(h)
+            for keeper, info in runs.items():
+                if info.get('merged_into'):
+                    continue    # its own members were handed over to that run
+                missing = []
+                for member in info.get('merged_from') or []:
+                    h = member.get('hash')
+                    steps = [hi for _, _, hi in signal_logger.run_segments(h)]
+                    # Trained on since, as a run of its own: left alone.
+                    if steps and h != self.current_exp_hash and max(steps) <= int(member.get('last_step', -1)):
+                        missing.append(member)
+                for member in missing:
+                    signal_logger.add_run_end_note(member['hash'], member.get('merge_note'),
+                                                   skip_prefixes=self.SYSTEM_SIGNAL_PREFIXES)
+                if missing:
+                    signal_logger.merge_run_histories(keeper, [m['hash'] for m in missing])
+        except Exception as e:
+            logger.warning(f"Could not bring the merged runs' curves up to date: {e}")
+
     def merge_runs(self, *hashes) -> Dict[str, Any]:
         """Merge two or more runs, no two of which trained the same steps.
 
@@ -1530,7 +1628,8 @@ class CheckpointManager:
         naming the run that continues it (and over how big a gap). Also refused
         when a run has no logged step, was already merged away, is the one
         currently loaded while it would be absorbed (it would keep logging under
-        its own hash), or in a read-only viewer.
+        its own hash), or in a read-only viewer. With several folders open, the
+        runs can be in any of them.
 
         Returns ``{"success", "message"}`` plus, on success, ``merged_hash``,
         ``absorbed_hashes``, ``gaps``, ``notes`` ({absorbed: note}) and ``note``
@@ -1551,8 +1650,9 @@ class CheckpointManager:
         if len(set(wanted)) != len(wanted):
             return refuse("A run can't be merged with itself.")
 
-        manifest = self._load_manifest()
-        experiments = manifest.setdefault('experiments', {})
+        manifests = self._load_manifests()
+        owners = self._run_owners(manifests)
+        experiments = {h: manifests[root]['experiments'][h] for h, root in owners.items()}
 
         def label(h: str) -> str:
             name = (experiments.get(h) or {}).get('experiment_name') or ''
@@ -1562,7 +1662,7 @@ class CheckpointManager:
 
         for h in wanted:
             if h not in experiments:
-                return refuse(f"Run {h} is not recorded under this experiment root.")
+                return refuse(f"Run {h} is not recorded under {self.given_root_log_dir}.")
             if experiments[h].get('merged_into'):
                 return refuse(f"Run {label(h)} was already merged into {label(experiments[h]['merged_into'])}.")
 
@@ -1643,6 +1743,11 @@ class CheckpointManager:
                 'merge_note': notes[a],
                 'merged_at': now,
             })
+        for m in members:
+            if m['hash'] in owners:
+                m.pop('root', None)
+                if owners[m['hash']] != owners[keeper]:
+                    m['root'] = owners[m['hash']].name
         members.sort(key=lambda m: m.get('first_step', 0))
         keeper_info['merged_from'] = members
         keeper_info.setdefault('merge_own_first_step', int(own_range(keeper)[0]))
@@ -1650,11 +1755,13 @@ class CheckpointManager:
         for m in members:
             if m['hash'] in experiments:
                 experiments[m['hash']]['merged_into'] = keeper
-        if manifest.get('latest_hash') in {m['hash'] for m in members}:
-            manifest['latest_hash'] = keeper
+        # In another folder, a member stays the latest run of its own.
+        if manifests[owners[keeper]].get('latest_hash') in {m['hash'] for m in members}:
+            manifests[owners[keeper]]['latest_hash'] = keeper
+        changed = {owners[h] for h in [keeper, *(m['hash'] for m in members)] if h in owners}
 
         try:
-            self._write_manifest(manifest)
+            self._write_manifests({root: manifests[root] for root in changed})
         except Exception as e:
             # Put the history back so the manifest and the curves agree.
             signal_logger.split_run_histories(keeper, absorbed)
@@ -1688,16 +1795,20 @@ class CheckpointManager:
         if self.read_only:
             return refuse("This is a read-only viewer: runs can't be split here.")
         exp_hash = str(exp_hash or '').strip()
-        manifest = self._load_manifest()
-        experiments = manifest.setdefault('experiments', {})
-        info = experiments.get(exp_hash)
+        manifests = self._load_manifests()
+        owners = self._run_owners(manifests)
+        info = manifests[owners[exp_hash]]['experiments'][exp_hash] if exp_hash in owners else None
         if not info:
-            return refuse(f"Run {exp_hash} is not recorded under this experiment root.")
+            return refuse(f"Run {exp_hash} is not recorded under {self.given_root_log_dir}.")
         if info.get('merged_into'):
             return refuse(f"Run {exp_hash} is part of merged run {info['merged_into']}; split that one.")
         members = info.get('merged_from') or []
         if not members:
             return refuse(f"Run {exp_hash} is not a merged run.")
+        elsewhere = sorted({m['root'] for m in members if m.get('root') and m.get('hash') not in owners})
+        if elsewhere:
+            return refuse(f"Run {exp_hash} is merged with runs of {', '.join(elsewhere)}, which is not open here: "
+                          "open the folder holding both to split it.")
 
         signal_logger = self._history_logger()
         if signal_logger is None:
@@ -1713,6 +1824,8 @@ class CheckpointManager:
             signal_logger.remove_point_note_text(m.get('hash'), m.get('merge_note'))
 
         for m in members:
+            root = owners.setdefault(m['hash'], owners[exp_hash])
+            experiments = manifests[root]['experiments']
             entry = experiments.get(m['hash'])
             if entry is None:  # manifest entry lost since the merge: rebuild a minimal one
                 entry = experiments[m['hash']] = {
@@ -1726,7 +1839,7 @@ class CheckpointManager:
             entry.pop('merged_into', None)
         for key in ('merged_from', 'merge_own_first_step', 'merged_at'):
             info.pop(key, None)
-        self._write_manifest(manifest)
+        self._write_manifests({root: manifests[root] for root in {owners[h] for h in [exp_hash, *member_hashes]}})
 
         logger.info(f"Split run {exp_hash} back into {member_hashes} ({moved.get('rows', 0)} history rows)")
         return {
@@ -3535,8 +3648,10 @@ class CheckpointManager:
             # The snapshot only holds sample ids, tags and discards. The rest of a
             # sibling root's per-sample stats (last signal values, predictions...)
             # lives in its own data store, which this root never loaded. A viewer
-            # (read-only) loaded none of them, its effective root's included.
-            if self.read_only or checkpoints_dir != self.checkpoints_dir:
+            # (read-only) loaded none of them, its effective root's included, and
+            # a session showing another root's run has put this one's aside.
+            if (self.read_only or checkpoints_dir != self.checkpoints_dir
+                    or getattr(ledgers.get_dataframe(), 'store_held', False) is True):
                 store = self._find_data_store(checkpoints_dir.parent)
                 if store is not None:
                     result['data_store'] = store
@@ -3926,6 +4041,14 @@ class CheckpointManager:
                 logger.error(f"[ERROR] Failed to apply config: {e}")
                 self.error_loading_checkpoint.append('config') if 'config' not in self.error_loading_checkpoint else None # Reset first_time to allow future auto-resume attempts if config application failed
 
+        # What is saved is this root's per-sample state: while a run of another
+        # root is shown, nothing is. Resuming saves again (see PauseController):
+        # what is trained then is this root's.
+        dfm = ledgers.get_dataframe() if load_data and not self.read_only else None
+        of_another_root = self.is_of_another_root(exp_hash)
+        if of_another_root and dfm != None and hasattr(dfm, 'hold_store'):  # noqa: E711 (ledger proxy)
+            dfm.hold_store()
+
         # Multi-root: load the sibling run's per-sample stats first, so the
         # checkpoint's own tags and discards (the snapshot below) apply on top
         if checkpoint_data.get('data_store') is not None:
@@ -3954,12 +4077,14 @@ class CheckpointManager:
 
                         # Merge only the checkpoint-specific columns (tags, discarded)
                         # This updates existing rows without replacing all data
-                        dfm.upsert_df(snapshot_df, force_flush=True)
-                        logger.info(f"[OK] Applied data snapshot ({len(snapshot_df)} rows)")
+                        rows = dfm.apply_snapshot(snapshot_df)
+                        logger.info(f"[OK] Applied data snapshot ({rows} of {len(snapshot_df)} rows)")
                 self.error_loading_checkpoint.remove('data') if 'data' in self.error_loading_checkpoint else None
             except Exception as e:
                 logger.error(f"[ERROR] Failed to apply data: {e}")
                 self.error_loading_checkpoint.append('data') if 'data' not in self.error_loading_checkpoint else None # Reset first_time to allow future auto-resume attempts if data application failed
+        if not of_another_root and getattr(dfm, 'store_held', False) is True:
+            dfm.release_store()
 
         # Restore RNG state if provided and not already restored
         if checkpoint_data.get('rng_state') and not self.read_only:  # a viewer's generators are its own

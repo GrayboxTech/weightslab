@@ -798,8 +798,13 @@ class H5DataFrameStore:
                 vals = df_norm[c].to_numpy()[order]
                 tgt = rec[c].dtype
                 if tgt.kind == "S":
-                    vals = np.array([("" if v is None else str(v)).encode()[:tgt.itemsize]
-                                     for v in vals], dtype=tgt)
+                    vals = [("" if v is None else str(v)).encode() for v in vals]
+                    if max(map(len, vals), default=0) > tgt.itemsize:
+                        # The column is as wide as the longest text of the last
+                        # rewrite ("nan" before the first predictions): cut to
+                        # it, the value can't be read back. Rewrite, wider.
+                        return False
+                    vals = np.array(vals, dtype=tgt)
                 else:
                     try:
                         vals = vals.astype(tgt, copy=False)
