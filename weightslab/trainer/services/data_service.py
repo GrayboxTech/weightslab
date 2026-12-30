@@ -5515,6 +5515,11 @@ class DataService:
 
         # 1) No query: just report counts (Needs lock for consistency)
         if request.query == "":
+            # Opened before the script had data, the Studio asks for nothing but
+            # this until there are samples: no other request refreshes the view.
+            view = self._all_datasets_df
+            if (view is None or view.empty) and not getattr(self, "_is_filtered", False):
+                self._slowUpdateInternals(force=True)
             with self._watched_lock("_lock[ApplyDataQuery/counts]"):
                  df = self._all_datasets_df
                  return self._build_success_response(
