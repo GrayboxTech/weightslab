@@ -1265,15 +1265,33 @@ class DataService:
         _upsert_box_stat('pred', row.get(SampleStatsEx.PREDICTION.value))
         return rec
 
+    def _is_a_loader_being_built(self) -> bool:
+        """A loader records its samples while it is being built, when their images
+        cannot be read yet: the ledger holds an empty placeholder until it is ready."""
+        try:
+            pending = {name for name, loader in get_dataloaders().items()
+                       if getattr(loader, "tracked_dataset", None) is None}
+            if not pending:
+                return False
+            origins = get_dataframe().get_df_view(column=SampleStatsEx.ORIGIN.value)
+            return bool(pending & set(np.unique(np.asarray(origins).astype(str))))
+        except Exception as e:
+            logger.debug(f"[_is_a_loader_being_built] {e}")
+            return False
+
     def _get_loader_by_origin(self, origin: str):
         """Dynamically retrieve loader for a specific origin (on-demand).
 
         Avoids maintaining persistent _loaders state; fetches only when needed.
         """
         try:
-            loader_names = get_dataloaders()
-            for loader_name in loader_names:
+            loaders = get_dataloaders()
+            for loader_name in loaders:
                 loader = self._ctx.components.get(loader_name)
+                if loader is None and isinstance(loaders, dict):
+                    # Registered since the components were last resolved (they
+                    # are kept for a few seconds).
+                    loader = loaders[loader_name]
                 if loader is None:
                     continue
                 tracked_ds = getattr(loader, "tracked_dataset", None)
@@ -5340,6 +5358,8 @@ class DataService:
                             if rec is None:
                                 continue
                             ordered_preview_records[row_pos] = rec
+                            if not any(st.name == 'raw_data' for st in rec.data_stats):
+                                continue   # kept, the cell would stay blank for good
                             try:
                                 self._preview_cache[int(rec.sample_id)] = rec
                             except (TypeError, ValueError):
@@ -5518,7 +5538,8 @@ class DataService:
             # Opened before the script had data, the Studio asks for nothing but
             # this until there are samples: no other request refreshes the view.
             view = self._all_datasets_df
-            if (view is None or view.empty) and not getattr(self, "_is_filtered", False):
+            if (view is None or view.empty) and not getattr(self, "_is_filtered", False) \
+                    and not self._is_a_loader_being_built():
                 self._slowUpdateInternals(force=True)
             with self._watched_lock("_lock[ApplyDataQuery/counts]"):
                  df = self._all_datasets_df
