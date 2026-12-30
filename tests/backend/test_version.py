@@ -13,6 +13,7 @@ from importlib.metadata import PackageNotFoundError
 from unittest.mock import patch
 
 import weightslab
+from weightslab import art
 
 _VERSION_FILE = os.path.join(os.path.dirname(weightslab.__file__), "VERSION")
 # Normalized PEP 440 public version, as release.yml writes it (no "v", no local).
@@ -42,6 +43,24 @@ class TestReleaseVersionFile(unittest.TestCase):
         with patch.object(weightslab, "_IS_MAIN_PROCESS", False), \
                 patch.dict(sys.modules, {"weightslab._version": built}):
             self.assertEqual(weightslab._resolve_version(), "9.9.9.dev1")
+
+
+class TestLeftoverOfAnUpdate(unittest.TestCase):
+    """uv on Windows can leave the old version's *.dist-info folder, empty: the
+    installed version then reads as None, which ended ``import weightslab``."""
+
+    def test_the_version_is_read_elsewhere(self):
+        with patch.object(weightslab, "_IS_MAIN_PROCESS", False), \
+                patch.dict(sys.modules, {"weightslab._version": None}), \
+                patch("importlib.metadata.version", return_value=None):
+            self.assertEqual(weightslab._resolve_version(), _read_version_file())
+
+    def test_the_banner_does_not_need_it(self):
+        built = types.ModuleType("weightslab._version")
+        built.__version__ = "9.9.9.dev1"
+        with patch.dict(sys.modules, {"weightslab._version": built}), \
+                patch("importlib.metadata.version", return_value=None):
+            self.assertEqual(art._package_version(), "9.9.9.dev1")
 
 
 if __name__ == "__main__":

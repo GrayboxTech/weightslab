@@ -219,7 +219,9 @@ def _resolve_version() -> str:
         pass
     try:
         from importlib.metadata import version as _dist_version
-        return _dist_version("weightslab")
+        _v = _dist_version("weightslab")
+        if _v:   # None: an empty *.dist-info an update left behind
+            return _v
     except Exception:
         pass
 
