@@ -179,6 +179,8 @@ panel), tick the runs and click **Merge selected**. A merged run shows a
   of the folders concerned, so it shows wherever they are opened next. A folder
   opened alone lists its own runs again when the run they were merged into is in
   another one; splitting such a run needs the folder holding both.
+  A run loaded from another folder and trained on is then listed in both, with the
+  same name, note and merges: a change to one of these is written in both.
 - **Loading weights at a step** of a merged run loads them from the run that
   trained that step: ``load_state(merged_hash, target_step=s)`` resolves the
   owner with ``resolve_run_for_step``.

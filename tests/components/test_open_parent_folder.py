@@ -254,6 +254,99 @@ class TestNameRunsOfSeveralFolders(OpenParentFolderTestCase):
         self.assertEqual(self.named(s)[a1], ("baseline", "loaded"))
         self.assertEqual((sorted(saved.glob("HP/*")), (saved / "manifest.yaml").read_text()), (configs, manifest))
 
+    @staticmethod
+    def shown_name():
+        """The Studio's "Experiment Name"."""
+        return ledgers.get_hyperparams()["experiment_name"]
+
+    def test_a_run_of_another_folder_trained_on_here_keeps_its_name_and_note(self):
+        a1, = self.write("a", 0.1)
+        self.write("b", 0.2)
+        s = self.open()
+        self.name(s, a1, "baseline", "keep this one")
+        started = s.runs()[a1].created
+
+        self.assertTrue(s.restore(a1).success)
+        self.assertEqual(s.train(3), a1)
+
+        self.assertEqual(self.named(s)[a1], ("baseline", "keep this one"))
+        self.assertEqual(s.runs()[a1].created, started)
+        self.close()
+        self.assertEqual(self.named(self.open("b"))[a1], ("baseline", "keep this one"))
+
+        # Both folders list it from now on, and say the same about it.
+        self.name(self.open(), a1, "renamed", "and noted again")
+        for folder in (None, "a", "b"):
+            self.assertEqual(self.named(self.open(folder))[a1], ("renamed", "and noted again"), folder)
+
+    def test_a_merged_run_of_another_folder_trained_on_here_can_be_split(self):
+        a1, a2 = self.write("a", 0.1, 0.11)
+        b1, = self.write("b", 0.2)
+        s = self.open()
+        self.assertTrue(self.merge(s, a1, a2).success)
+        self.assertTrue(s.restore(a2).success)
+        self.assertEqual(s.train(3), a2)
+        self.assertEqual(len(s.runs()[a2].merged_segments), 2)
+        self.close()
+
+        s = self.open()
+        self.assertEqual(set(s.runs()), {a2, b1})
+        self.assertEqual(self.curves()[a2], list(range(13)))
+        refused = self.split(self.open("b"), a2)
+        self.assertIn("merged with runs of a,", refused.message)
+
+        self.assertTrue(self.split(self.open(), a2).success)
+
+        for folder, runs in ((None, {a1, a2, b1}), ("a", {a1, a2})):
+            s = self.open(folder)
+            self.assertEqual(set(s.runs()), runs, folder)
+            self.assertEqual(len(s.runs()[a2].merged_segments), 0, folder)
+            self.assertEqual(self.curves()[a1], list(range(5)), folder)
+            self.assertEqual(self.curves()[a2][0], 5, folder)
+
+    def test_a_merge_is_known_in_every_folder_listing_the_run(self):
+        a1, a2 = self.write("a", 0.1, 0.11)
+        self.write("b", 0.2)
+        s = self.open()
+        self.assertTrue(s.restore(a2).success)
+        self.assertEqual(s.train(3), a2)
+
+        self.assertTrue(self.merge(s, a1, a2).success)
+
+        self.close()
+        s = self.open("a")
+        self.assertEqual(set(s.runs()), {a2})
+        self.assertTrue(self.split(s, a2).success)
+        self.assertEqual(set(s.runs()), {a1, a2})
+        self.assertTrue({a1, a2} <= set(self.open().runs()))
+
+    def test_the_loaded_run_is_shown_under_its_own_name(self):
+        """Runs with the same hyperparameters share one saved configuration."""
+        s = self.open("a")
+        first = s.train(5)
+        s.discard(2)
+        second = s.train(5)
+        self.assertEqual(first[:8], second[:8])
+        self.name(s, second, "second", "")
+        self.name(s, first, "first", "")
+
+        for run, name in ((first, "first"), (second, "second")):
+            self.assertTrue(s.restore(run).success)
+            self.assertEqual(self.shown_name(), name)
+
+    def test_a_script_started_again_names_its_new_runs_itself(self):
+        kept = {"checkpoint_manager": {"load_config": False}}
+        self.settings = {"experiment_name": "monday", **kept}
+        monday, = self.write("a", 0.1)
+        self.settings = {"experiment_name": "tuesday", **kept}
+
+        s = self.open("a", lr=0.3)
+        self.assertEqual(self.shown_name(), "tuesday")
+        tuesday = s.train(5)
+
+        names = {h: name for h, (name, _) in self.named(s).items()}
+        self.assertEqual(names, {monday: "monday", tuesday: "tuesday"})
+
 
 class TestSampleStateOfTheOpenedRun(OpenParentFolderTestCase):
     def saved(self, folder):

@@ -779,6 +779,47 @@ class CheckpointManager:
                 owners.setdefault(h, root)
         return owners
 
+    # What a manifest entry says about the run itself, not about its files here.
+    _RUN_DESCRIPTION = ('experiment_name', 'notes', 'merged_into', 'merged_from', 'merge_own_first_step', 'merged_at')
+
+    def _describe_in_every_root(self, manifests: Dict[Path, Dict[str, Any]], *hashes: str) -> set:
+        """Make every root listing one of the runs *hashes* say the same about it
+        as the root it belongs to: a run loaded from another root and trained on
+        is listed in both. Returns the roots whose manifest has to be written."""
+        owners = self._run_owners(manifests)
+        changed = set()
+        for h in hashes:
+            source = manifests[owners[h]]['experiments'][h]
+            for root, manifest in manifests.items():
+                here = manifest.get('experiments') or {}
+                if h not in here:
+                    continue
+                changed.add(root)
+                entry = here[h]
+                for key in self._RUN_DESCRIPTION:
+                    if key in source:
+                        entry[key] = source[key]
+                    else:
+                        entry.pop(key, None)
+                if entry.get('merged_from'):
+                    entry['merged_from'] = self._members_seen_from(here, entry['merged_from'], owners)
+        return changed
+
+    @staticmethod
+    def _members_seen_from(here: Dict[str, Any], members: List[Dict[str, Any]],
+                           owners: Dict[str, Path]) -> List[Dict[str, Any]]:
+        """The members of a merged run for the manifest listing the runs *here*:
+        one that is not among them names the root it is in (``root``)."""
+        out = []
+        for member in members:
+            member, h = dict(member), member.get('hash')
+            if h in here:
+                member.pop('root', None)
+            elif h in owners:
+                member['root'] = owners[h].name
+            out.append(member)
+        return out
+
     def _write_manifests(self, manifests: Dict[Path, Dict[str, Any]]) -> None:
         """Write several roots' manifests, or none of them."""
         paths = [root / "checkpoints" / "manifest.yaml" for root in manifests]
@@ -805,27 +846,36 @@ class CheckpointManager:
                     for info in manifest['experiments'].values()
                     if info.get('experiment_name')
                 }
+                # A run loaded from another root and trained on here is no new
+                # run: it stays what its own root says it is.
+                manifests = self._load_manifests()
+                owners = self._run_owners(manifests)
+                known = (manifests[owners[exp_hash]]['experiments'][exp_hash] or {}) if exp_hash in owners else {}
                 configured_name = (self.get_HP_snapshot() or {}).get('experiment_name')
-                experiment_name = configured_name or generate_experiment_name(
+                experiment_name = known.get('experiment_name') or configured_name or generate_experiment_name(
                     is_taken=lambda n: n in existing_names
                 )
                 manifest['experiments'][exp_hash] = {
                     'hp_hash': component_hashes.get('hp', exp_hash[0:8]),
                     'model_hash': component_hashes.get('model', exp_hash[8:16]),
                     'data_hash': component_hashes.get('data', exp_hash[16:24]),
-                    'created': datetime.now().isoformat(),
+                    'created': known.get('created') or datetime.now().isoformat(),
                     'last_used': datetime.now().isoformat(),
                     'latest_weight_checkpoint': None,
                     'latest_weight_step': None,
+                    **{key: known[key] for key in self._RUN_DESCRIPTION if key in known},
                     'experiment_name': experiment_name,
-                    'notes': self._take_new_run_note(exp_hash),
+                    'notes': known.get('notes') or '',
                 }
+                if known.get('merged_from'):
+                    manifest['experiments'][exp_hash]['merged_from'] = self._members_seen_from(
+                        manifest['experiments'], known['merged_from'], owners)
             else:
                 manifest['experiments'][exp_hash]['last_used'] = datetime.now().isoformat()
-                note = self._take_new_run_note(exp_hash)
-                if note:
-                    old = manifest['experiments'][exp_hash].get('notes') or ''
-                    manifest['experiments'][exp_hash]['notes'] = f"{old}\n{note}" if old else note
+            note = self._take_new_run_note(exp_hash)
+            if note:
+                old = manifest['experiments'][exp_hash].get('notes') or ''
+                manifest['experiments'][exp_hash]['notes'] = f"{old}\n{note}" if old else note
 
             manifest['latest_hash'] = exp_hash
             manifest['last_updated'] = datetime.now().isoformat()
@@ -1297,14 +1347,16 @@ class CheckpointManager:
         return self._edit_run(exp_hash, notes=notes or '')
 
     def _edit_run(self, exp_hash: str, **fields) -> bool:
-        """Set *fields* of a run's manifest entry, in the root it belongs to.
-        False when no discovered root has it, or for a viewer over that root."""
+        """Set *fields* of a run's manifest entry, in the root it belongs to and
+        in any other listing it. False when no discovered root has it, or for a
+        viewer over that root (which writes to its own root only)."""
         manifests = self._load_manifests()
         root = self._run_owners(manifests).get(exp_hash)
         if root is None or (self.read_only and root != self.root_log_dir):
             return False
         manifests[root]['experiments'][exp_hash].update(fields)
-        self._write_manifest(manifests[root], root)
+        changed = {root} if self.read_only else self._describe_in_every_root(manifests, exp_hash)
+        self._write_manifests({r: manifests[r] for r in changed})
         return True
 
     # ------------------------------------------------------------------
@@ -1744,11 +1796,6 @@ class CheckpointManager:
                 'merge_note': notes[a],
                 'merged_at': now,
             })
-        for m in members:
-            if m['hash'] in owners:
-                m.pop('root', None)
-                if owners[m['hash']] != owners[keeper]:
-                    m['root'] = owners[m['hash']].name
         members.sort(key=lambda m: m.get('first_step', 0))
         keeper_info['merged_from'] = members
         keeper_info.setdefault('merge_own_first_step', int(own_range(keeper)[0]))
@@ -1756,10 +1803,13 @@ class CheckpointManager:
         for m in members:
             if m['hash'] in experiments:
                 experiments[m['hash']]['merged_into'] = keeper
+        changed = self._describe_in_every_root(
+            manifests, keeper, *(m['hash'] for m in members if m['hash'] in owners))
         # In another folder, a member stays the latest run of its own.
-        if manifests[owners[keeper]].get('latest_hash') in {m['hash'] for m in members}:
-            manifests[owners[keeper]]['latest_hash'] = keeper
-        changed = {owners[h] for h in [keeper, *(m['hash'] for m in members)] if h in owners}
+        for root in changed:
+            if (keeper in manifests[root]['experiments']
+                    and manifests[root].get('latest_hash') in {m['hash'] for m in members}):
+                manifests[root]['latest_hash'] = keeper
 
         try:
             self._write_manifests({root: manifests[root] for root in changed})
@@ -1840,7 +1890,8 @@ class CheckpointManager:
             entry.pop('merged_into', None)
         for key in ('merged_from', 'merge_own_first_step', 'merged_at'):
             info.pop(key, None)
-        self._write_manifests({root: manifests[root] for root in {owners[h] for h in [exp_hash, *member_hashes]}})
+        changed = self._describe_in_every_root(manifests, exp_hash, *member_hashes)
+        self._write_manifests({root: manifests[root] for root in changed})
 
         logger.info(f"Split run {exp_hash} back into {member_hashes} ({moved.get('rows', 0)} history rows)")
         return {
@@ -4211,6 +4262,11 @@ class CheckpointManager:
                 self._view_loaded = True
                 self._show_experiment_name(exp_info.get('experiment_name')
                                            or (located[0].parent.name if located else None))
+            elif not partial_ok:
+                # The saved configuration is shared by the runs with these
+                # hyperparameters: its name may be another run's. Not at start-up
+                # (partial_ok): the script names the runs it is about to train.
+                self._show_experiment_name(exp_info.get('experiment_name'))
             self._run_experiment_load_hooks(exp_hash, located[0].parent if located else self.root_log_dir)
             logger.info(f"\n[OK] Successfully loaded and applied state: {exp_hash[:16]}")
         else:
@@ -4249,7 +4305,7 @@ class CheckpointManager:
 
     @staticmethod
     def _show_experiment_name(name: Optional[str]) -> None:
-        """Show the loaded run's name as the viewer's experiment name (UI header)."""
+        """Show the loaded run's name as the experiment name (UI header)."""
         if not name:
             return
         try:
