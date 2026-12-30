@@ -60,6 +60,30 @@ same, so the model directory is reused and only a new data/weights
 checkpoint is written. The same applies to changing only hyperparameters or
 only the model.
 
+Runs that wrap only some of the three
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+You don't have to wrap hyperparameters, model **and** data. The segment of
+what you left out is ``00000000`` (without wrapped hyperparameters, HP is
+``92eee20f``, the hash of an empty config). These runs are saved, listed,
+loaded, resumed, merged and split like any other:
+
+- **What the run did not wrap is left alone** when you load it: a run without
+  hyperparameters keeps the live ones, a run without a model keeps the live
+  weights. The message says so, e.g. ``model left as is (this run wrapped
+  none)``.
+- **What your script does not wrap is not put into it.** Loading a run that has
+  a model from a script that wraps none restores the rest; resuming then starts
+  a new run, since that model is not what is being trained.
+- **A missing file is still an error.** If a component was wrapped but its file
+  is gone or damaged, the load fails, names the file, and changes nothing.
+- **Data only.** The run is saved in the ``root_log_dir`` of the wrapped data
+  the first time training resumes.
+- **Serving before wrapping.** Points logged before the model and the data are
+  wrapped (``wl.serve()`` first, the trainer builds them later) move to the
+  first run once it starts. In experiments made by earlier versions they still
+  show as a run ending in zeros; loading it loads the run it belongs to.
+
 Pending vs. immediate changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -149,6 +173,14 @@ panel), tick the runs and click **Merge selected**. A merged run shows a
   undo the merge, removes the merge notes, and leaves any note you wrote
   yourself. Splitting a run built from several merges gives back every
   original run.
+- **Runs of several folders.** With ``root_log_dir`` set to a folder holding
+  several experiments (see `Multi-root experiments`_), any of their runs can be
+  merged, also with one of another folder. The merge is written in the manifests
+  of the folders concerned, so it shows wherever they are opened next. A folder
+  opened alone lists its own runs again when the run they were merged into is in
+  another one; splitting such a run needs the folder holding both.
+  A run loaded from another folder and trained on is then listed in both, with the
+  same name, note and merges: a change to one of these is written in both.
 - **Loading weights at a step** of a merged run loads them from the run that
   trained that step: ``load_state(merged_hash, target_step=s)`` resolves the
   owner with ``resolve_run_for_step``.
@@ -305,6 +337,11 @@ is not). Given what it finds:
   hyperparameters, and data state are loaded, and any further training
   writes new checkpoints there too. It's exactly as if you had pointed
   ``root_log_dir`` at that sub-directory directly.
+
+The per-sample state (last signal values, predictions, tags) is the adopted
+root's as well. Loading a run of another root shows that run's instead, and
+saves nothing until training resumes, so neither root's own state is changed by
+looking at the other.
 
 Regardless of how many roots are found, **signal-history curves are merged
 from every one of them** into the active logger, so training curves read as

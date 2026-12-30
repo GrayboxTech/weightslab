@@ -17,7 +17,7 @@ from weightslab.utils.tools import array_id_2bytes, safe_reset_index
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from weightslab.data.h5_dataframe_store import H5DataFrameStore
 from weightslab.data.dataframe_manager import create_ledger_manager
-from weightslab.backend.ledgers import get_hyperparams, resolve_hp_name, register_dataframe, get_dataframe
+from weightslab.backend.ledgers import get_hyperparams, resolve_hp_name, register_dataframe, get_dataframe, get_checkpoint_manager
 from weightslab.data.data_utils import (
     _detect_dataset_split,
     get_mask
@@ -716,7 +716,13 @@ class DataSampleTrackingWrapper(Dataset):
         except Exception as e:
             logger.debug(f"Could not resolve root_log_dir from hyperparams: {e}")
 
-        return None
+        # No hyperparameters wrapped: where the model's runs are saved, else the
+        # directory `weightslab start [DIR]` exports (ModelInterface uses it too).
+        manager_root = getattr(get_checkpoint_manager(), "root_log_dir", None)
+        if isinstance(manager_root, (str, os.PathLike)):
+            return Path(manager_root)
+        env_root = os.environ.get("WEIGHTSLAB_ROOT_LOG_DIR")
+        return Path(env_root) if env_root and os.path.isdir(env_root) else None
 
     def _get_experiment_dump_to_train_steps_ratio(self) -> Optional[Path]:
         """Resolve root log directory from hyperparams if not provided."""

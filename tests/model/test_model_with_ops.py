@@ -1,6 +1,7 @@
 """ Tests for model logic."""
 import os
 import shutil
+import tempfile
 import time
 import warnings; warnings.filterwarnings("ignore")
 import unittest
@@ -9,6 +10,7 @@ import torch.optim as opt
 
 from os import path
 from tqdm import trange
+from unittest import mock
 from torch.nn import functional as F
 
 from torchvision import datasets as ds
@@ -27,6 +29,16 @@ TMP_DIR = '/tmp/utests/'; os.makedirs('/tmp/utests/', exist_ok=True)
 
 # @unittest.skip("Constraint detection and propagation tests are currently skipped due to ongoing refactor and potential changes in the underlying implementation. Will be re-enabled once the new system is in place more modeling.")
 class NetworkWithOpsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # These models train long enough to be checkpointed. Not into
+        # ./root_log_dir, the default: the next test session would resume them.
+        root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(root.cleanup)
+        env = mock.patch.dict(os.environ, {"WEIGHTSLAB_ROOT_LOG_DIR": root.name})
+        env.start()
+        cls.addClassCleanup(env.stop)
+
     def setUp(self) -> None:
         print(f"\n--- Start {self._testMethodName} ---\n")
         self.stamp = time.time()

@@ -104,6 +104,12 @@ class CheckpointReadOnlyViewerTests(unittest.TestCase):
         again = CheckpointManager(root_log_dir=str(self.parent), read_only=True)
         self.assertEqual(len(again.discovered_root_dirs), 2, "the workspace is never taken for a run")
 
+    def test_runs_of_the_other_folders_are_not_renamed(self):
+        manager = self._viewer()
+        self.assertFalse(manager.rename_run(self.hash_a, "renamed"))
+        self.assertFalse(manager.set_run_notes(self.hash_a, "noted"))
+        self._assert_runs_untouched()
+
     def test_every_root_is_listed(self):
         runs = {r["hash"]: r for r in self._viewer().list_runs()}
         self.assertEqual(set(runs), {self.hash_a, self.hash_b})

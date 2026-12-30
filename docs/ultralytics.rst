@@ -79,7 +79,8 @@ What gets tracked
 
 - ``train/box_per_sample``, bounding-box regression loss per image
 - ``train/cls_per_sample``, classification loss per image
-- ``train/dfl_per_sample``, distribution focal loss per image
+- ``train/dfl_per_sample``, distribution focal loss per image (models with
+  distribution bins; YOLO26 has none and regresses boxes on an L1 distance)
 - Live NMS prediction overlay visible in the studio
 
 **Per-sample val signals**:
@@ -89,9 +90,30 @@ What gets tracked
 
 **Aggregate curves** (one value per epoch):
 
-- ``train/box``, ``train/cls``, ``train/dfl``
+- ``train/box``, ``train/cls``, ``train/dfl`` (``train/l1`` for YOLO26)
 - ``val/precision``, ``val/recall``, ``val/mAP50``, ``val/mAP50-95``,
   ``val/fitness``
+
+Several runs, and loading one back
+----------------------------------
+
+Runs that share a ``root_log_dir`` are listed together in the studio (click the
+experiment hash), whatever their model: ``yolo11n`` next to ``yolo26s``, another
+number of classes, frozen layers. *Load* works from any of them while another one
+is training: every checkpoint also holds its model without the weights, from
+which the trainer's model is rebuilt, and the EMA shadow Ultralytics validates
+with, the optimizer and the scheduler follow. Training then continues that run
+where it stopped.
+
+- Runs of another model saved before v3.0.3 do not have that information: they
+  load only from a script that builds the same model.
+- A run trained on fewer classes than the current dataset has can be loaded and
+  inspected, but training stays paused: its loss cannot take those labels.
+- Not available in multi-GPU training, for a run of another model.
+
+The Modeling tab draws the live model's graph and runs it on the images picked
+in the grid. Whole layers and single neurons can be frozen, reset and perturbed;
+pruning and adding neurons are not available for these models.
 
 Discard behavior
 ----------------
@@ -163,7 +185,7 @@ End-to-end sequence
    wl.serve(serving_grpc=cfg.get("serving_grpc", True),
             serving_cli=cfg.get("serving_cli", False))
 
-   # 3) Block the main thread until the UI signals training to start
+   # 3) Start right away. Leave this line out to start from the studio's Train button.
    wl.start_training(timeout=3)
 
    # 4) Train, WLAwareTrainer handles all WL wiring internally
@@ -190,7 +212,7 @@ Running the bundled example
 
    .. code-block:: bash
 
-      pip install weightslab "ultralytics==8.4.16"
+      pip install weightslab "ultralytics>=8.4.16"
 
 2. Set ``data_root`` in ``config.yaml`` to your YOLO-format ``data.yaml``
    file (or adjust the path in ``main.py``).

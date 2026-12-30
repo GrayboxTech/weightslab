@@ -179,6 +179,7 @@ class LedgeredDataFrameManager:
     def __init__(self, flush_interval: float = 3.0, flush_max_rows: int = 100, enable_flushing_threads: bool = True, enable_h5_persistence: bool = True):
         self._df: pd.DataFrame = pd.DataFrame()
         self._store: H5DataFrameStore | None = None
+        self.store_held = False     # see hold_store
         self._array_store: H5ArrayStore | None = None
         self._origin_revisions: Dict[str, int] = {}
         # Bumped ONLY when the `discarded` column changes. The deny-list cache
@@ -230,6 +231,25 @@ class LedgeredDataFrameManager:
         # Tags/discards to restore per loader after an unreadable data.h5 was
         # set aside (see set_store / _apply_recovery_snapshot).
         self._recovery_snapshot = None
+
+    def hold_store(self) -> None:
+        """Stop saving to the data store: the ledger is about to show a run of
+        another folder, whose values must not replace those of this one. What
+        is held so far is saved first. Until release_store()."""
+        if self.store_held:
+            return
+        self.flush()
+        with self._lock:
+            self.store_held = True
+
+    def release_store(self, rewrite: bool = False) -> None:
+        """Save to the data store again. ``rewrite``: every row, as what the
+        ledger shows is what this folder goes on from."""
+        with self._lock:
+            self.store_held = False
+            if rewrite and not self._df.empty:
+                self.mark_dirty_batch(self._df.index.get_level_values(0).unique().tolist(), force_flush=True)
+        self._persist_tag_registry()
 
     def set_store(self, store: H5DataFrameStore):
         with self._lock:
@@ -760,7 +780,7 @@ class LedgeredDataFrameManager:
             self._persist_tag_registry()
 
     def _persist_tag_registry(self) -> None:
-        if not self._enable_h5_persistence or self._store is None:
+        if not self._enable_h5_persistence or self._store is None or self.store_held:
             return
         try:
             reg = self.get_categorical_tags()
@@ -1256,6 +1276,24 @@ class LedgeredDataFrameManager:
             self._bump_origin_revisions(affected_origins)
             if SampleStats.Ex.DISCARDED.value in set(df_norm.columns):
                 self._bump_discard_revisions(affected_origins)
+
+    def apply_snapshot(self, snapshot: pd.DataFrame) -> int:
+        """Apply a checkpoint's tags and discards to the samples held here.
+
+        A snapshot covers every split of its run but does not say which split a
+        sample is in. Rows for samples no loader registered (yet) would be
+        created without an ``origin``, which every reader relies on -- and which
+        the view never picks up later, as it does not change once registered.
+        They are left out: each loader applies the snapshot when it registers.
+        Returns how many rows were applied.
+        """
+        with self._lock:
+            held = set() if self._df.empty else set(self._df.index.get_level_values(0))
+        ids = self._normalize_sample_id_index(snapshot.index.get_level_values(0))
+        snapshot = snapshot[np.asarray(pd.Index(ids).isin(held))]
+        if not snapshot.empty:
+            self.upsert_df(snapshot, force_flush=True)
+        return len(snapshot)
 
     def mark_dirty(self, sample_id: int):
         """Mark sample as dirty for H5 flush.
@@ -2634,7 +2672,7 @@ class LedgeredDataFrameManager:
                  return
 
         try:
-            if self._store is None or self._df.empty or not self._pending:
+            if self._store is None or self.store_held or self._df.empty or not self._pending:
                 return
 
             work = list(self._pending)

@@ -112,7 +112,9 @@ def _package_version_raw() -> str:
     try:
         from importlib.metadata import version as _dist_version, PackageNotFoundError
         try:
-            return _dist_version("weightslab")
+            installed = _dist_version("weightslab")
+            if installed:   # None: an empty *.dist-info an update left behind
+                return installed
         except PackageNotFoundError:
             pass
     except Exception:

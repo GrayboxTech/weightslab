@@ -1066,6 +1066,9 @@ class Ledger:
         `path` into the hyperparams registry under `name`. The file is polled
         every `poll_interval` seconds. If a watcher already exists for `name`
         it will be stopped and replaced.
+
+        A file that is there is loaded before this returns: loaded later, from
+        the watcher's thread, it would overwrite a value changed meanwhile.
         """
         with self._lock:
             # stop existing watcher if present
@@ -1078,25 +1081,31 @@ class Ledger:
                     pass
 
             stop_event = threading.Event()
+            last_mtime = None
+
+            def _load_if_changed():
+                nonlocal last_mtime
+                if not os.path.exists(path):
+                    return
+                mtime = os.path.getmtime(path)
+                if mtime == last_mtime:
+                    return
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = yaml.safe_load(f)
+                if data is None:
+                    data = {}
+                with self._lock:
+                    # stopped or replaced while it was reading the file
+                    if stop_event.is_set():
+                        return
+                    if isinstance(data, dict):  # ignore invalid top-level content
+                        self.register_hyperparams(params=data, name=name)
+                last_mtime = mtime
 
             def _watcher():
-                last_mtime = None
-                # initial load if present
                 while not stop_event.is_set():
                     try:
-                        if os.path.exists(path):
-                            mtime = os.path.getmtime(path)
-                            if last_mtime is None or mtime != last_mtime:
-                                with open(path, 'r', encoding='utf-8') as f:
-                                    data = yaml.safe_load(f)
-                                if data is None:
-                                    data = {}
-                                if not isinstance(data, dict):
-                                    # ignore invalid top-level content
-                                    last_mtime = mtime
-                                else:
-                                    self.register_hyperparams(params=data, name=name)
-                                    last_mtime = mtime
+                        _load_if_changed()
                         # sleep with small increments to be responsive to stop_event
                         for _ in range(int(max(1, poll_interval * 10))):
                             if stop_event.is_set():
@@ -1105,6 +1114,11 @@ class Ledger:
                     except Exception:
                         # swallow errors to keep watcher alive; user can inspect file
                         time.sleep(poll_interval)
+
+            try:
+                _load_if_changed()
+            except Exception:
+                pass  # unreadable for now: the watcher tries again
 
             th = threading.Thread(target=_watcher, name=f"WL-HP_Watcher_{name}", daemon=True)
             self._hp_watchers[name] = {'path': path, 'thread': th, 'stop_event': stop_event}

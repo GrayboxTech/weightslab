@@ -45,7 +45,8 @@ from typing import Any, Dict, List, Optional, Set
 from datetime import datetime
 
 from weightslab.components.global_monitoring import guard_training_context, guard_testing_context
-from weightslab.components.experiment_hash import ExperimentHashGenerator
+from weightslab.components.experiment_hash import (
+    ExperimentHashGenerator, UNWRAPPED_HASH, config_is_unwrapped, segment_is_unwrapped)
 from weightslab.data.h5_recovery import read_snapshot_table
 from weightslab.components.experiment_naming import generate_experiment_name
 from weightslab.components.checkpoint_retention import KeepBestPolicy, steps_to_prune
@@ -71,6 +72,32 @@ logger = logging.getLogger(__name__)
 # owns the hash. They let a script attach what WeightsLab itself did not persist
 # for that run (e.g. predictions kept in the script's own files).
 _EXPERIMENT_LOAD_HOOKS: List[Any] = []
+
+# (describe, build) of the integration whose models are rebuilt from a small
+# description rather than from a pickled architecture (register_model_spec).
+_MODEL_SPEC: Optional[tuple] = None
+
+
+def register_model_spec(describe, build) -> None:
+    """Let checkpoints carry how to rebuild their model.
+
+    ``describe(model)`` returns a picklable dict, stored in every weights
+    checkpoint, or None when it does not know the model. When a run is loaded,
+    ``build(description)`` returns the model to register (already wrapped)
+    before its weights are put in, or None when the live model already is that
+    one. For live models that cannot be pickled whole (Ultralytics)."""
+    global _MODEL_SPEC
+    _MODEL_SPEC = (describe, build)
+
+
+def _describe_model(model) -> Optional[Dict[str, Any]]:
+    if _MODEL_SPEC is None or model is None:
+        return None
+    try:
+        return _MODEL_SPEC[0](model)
+    except Exception as e:
+        logger.warning(f"Could not describe the model for its checkpoints: {e}")
+        return None
 
 
 def _unwrap_ledger_model():
@@ -232,6 +259,10 @@ class CheckpointManager:
         # First time only
         self.first_time = True
         self.error_loading_checkpoint = []
+        # What the last load_state did, per component ('hyperparameters',
+        # 'model', 'weights', 'data'): see describe_last_load.
+        self.last_load_report: Dict[str, Any] = {'loaded': set(), 'skipped': {}, 'failed': {}, 'refused': False}
+        self.load_failure = ""
 
         # Pending changes tracking
         self._pending_model = None
@@ -272,6 +303,7 @@ class CheckpointManager:
         # stays in memory, see _bind_logger_to_disk).
         if self.is_multi_root or self.read_only:
             self._merge_sibling_logger_histories()
+        self._sync_merged_history()
 
         if self.read_only:
             # Nothing is registered yet (no data, no model): the experiment's
@@ -281,6 +313,8 @@ class CheckpointManager:
                 f"{len(self.discovered_root_dirs)} experiment root(s); current experiment "
                 f"{self.current_exp_hash} from {self.root_log_dir}")
             return
+
+        self._record_unlisted_runs()
 
         # Automatically resume latest state when an existing root_log_dir is provided
         self._bootstrap_latest_state(load_model=load_model, load_config=load_config, load_data=load_data, force=self.first_time)
@@ -299,6 +333,86 @@ class CheckpointManager:
             f" step_counter={self._step_counter}\n"
             f")"
         )
+
+    # =========================
+    # PARTLY WRAPPED EXPERIMENTS
+    # =========================
+    # A script may wrap only some of its hyperparameters, model and data. The
+    # segment of what it left out is UNWRAPPED_HASH ("00000000") in the
+    # experiment hash; nothing is saved for it, and loading such a run leaves
+    # the live one alone.
+    def _session_wraps(self, component: str) -> bool:
+        """Whether this process wrapped its 'hp', 'model' or 'data'."""
+        if component == 'hp':
+            return not config_is_unwrapped(self.get_HP_snapshot())
+        if component == 'model':
+            return self._has_registered_model()
+        try:
+            return ledgers.get_dataframe() != None  # noqa: E711 -- an empty ledger Proxy equals None
+        except Exception:
+            return False
+
+    def _live_model_is_not_of(self, exp_hash: Optional[str]) -> bool:
+        """Whether run *exp_hash* wrapped no model while this session does: its
+        weights must not be saved as that run's. (A live model that can't be
+        hashed may well be that run's own: its segment is zeros too.)"""
+        return segment_is_unwrapped('model', str(exp_hash or '')[8:16]) and self._live_model_hash() is not None
+
+    def _dump_enabled(self, option: str) -> bool:
+        """The live ``checkpoint_manager.<option>`` setting (default True)."""
+        manager_hp = self.get_HP_snapshot().get('checkpoint_manager') or {}
+        return bool(manager_hp.get(option, True)) if hasattr(manager_hp, 'get') else True
+
+    def describe_last_load(self) -> str:
+        """What the last load_state could not or need not restore, for the user ('' if nothing)."""
+        report = self.last_load_report
+        failed = [f"{name}: {why}" for name, why in report['failed'].items()]
+        if report['refused']:
+            return "; ".join(failed) + ". Nothing was changed"
+        if self.load_failure:
+            return self.load_failure
+        if self.error_loading_checkpoint:
+            return f"could not apply its {', '.join(self.error_loading_checkpoint)} (see the log)"
+        became = [f"loaded run {report['became']}, which it belongs to"] if report.get('became') else []
+        return "; ".join(became + failed + [f"{name} left as is ({why})" for name, why in report['skipped'].items()])
+
+    def _run_an_early_hash_became(self, exp_hash: str) -> Optional[str]:
+        """The recorded run that *exp_hash* turned into, or None.
+
+        A point logged before everything was wrapped (serving starts first, then
+        the trainer builds the model and the data) went under a hash with
+        UNWRAPPED_HASH segments that no run was ever saved under. New sessions
+        move those points to the first run (see _adopt_early_history), but
+        experiments written before that still show such a hash in their plots.
+        It is the first run whose other segments are the same.
+        """
+        exp_hash = str(exp_hash or '')
+        segments = [exp_hash[i:i + 8] for i in (0, 8, 16)]
+        if len(exp_hash) != 24 or UNWRAPPED_HASH not in segments or segments == [UNWRAPPED_HASH] * 3:
+            return None
+        matches = [
+            run for run in self.list_runs()
+            if all(seg in (UNWRAPPED_HASH, run['hash'][i:i + 8]) for seg, i in zip(segments, (0, 8, 16)))
+        ]
+        return min(matches, key=lambda run: run.get('created') or '')['hash'] if matches else None
+
+    def _adopt_early_history(self, early_hash: str, exp_hash: str) -> None:
+        """Move what was logged before everything was wrapped to the run it was
+        logged for. *early_hash* was never saved, so its curves would stay in
+        the plots as a run that is not in the list and can't be loaded."""
+        if self._locate_experiment(early_hash) is not None:
+            return   # a real run, of this root or of a sibling one
+        completed = any(early_hash[i:i + 8] == UNWRAPPED_HASH != exp_hash[i:i + 8] for i in (0, 8, 16))
+        signal_logger = self._history_logger() if completed else None
+        if signal_logger is None:
+            return
+        try:
+            moved = signal_logger.merge_run_histories(exp_hash, [early_hash], keep_origin=False)
+            if moved.get('rows'):
+                logger.info(f"Moved {moved['rows']} value(s) logged under {early_hash}, before everything "
+                            f"was wrapped, to run {exp_hash}")
+        except Exception as e:
+            logger.warning(f"Could not move what was logged under {early_hash} to run {exp_hash}: {e}")
 
     # =========================
     # MULTI-ROOT DISCOVERY
@@ -622,22 +736,102 @@ class CheckpointManager:
         model_hash_dir = self.models_dir / exp_hash[8:-8]
         data_hash_dir = self.data_checkpoint_dir / exp_hash[-8:]
 
-        if create_model_dir:
+        # No folder for a component the run did not wrap: nothing is saved in it.
+        if create_model_dir and exp_hash[8:-8] != UNWRAPPED_HASH:
             model_hash_dir.mkdir(exist_ok=True)
-        if create_hp_dir:
+        if create_hp_dir and exp_hash[:8] != UNWRAPPED_HASH:
             hp_hash_dir.mkdir(exist_ok=True)
-        if create_data_dir:
+        if create_data_dir and exp_hash[-8:] != UNWRAPPED_HASH:
             data_hash_dir.mkdir(exist_ok=True)
 
         logger.debug(f"Created checkpoint directories for {exp_hash}: hp_dir={hp_hash_dir}, model_dir={model_hash_dir}, data_dir={data_hash_dir}")
         self._update_manifest(exp_hash)
 
     @_writes()
-    def _write_manifest(self, manifest: Dict[str, Any]) -> None:
-        """Persist a manifest dict to disk (shared by the run-metadata setters below)."""
-        self.manifest_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.manifest_file, 'w') as f:
+    def _write_manifest(self, manifest: Dict[str, Any], root: Optional[Path] = None) -> None:
+        """Persist a manifest dict to disk (shared by the run-metadata setters
+        below): this root's, or the one of another discovered *root*."""
+        path = self.manifest_file if root in (None, self.root_log_dir) else root / "checkpoints" / "manifest.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'w') as f:
             yaml.dump(manifest, f, default_flow_style=False, sort_keys=False)
+
+    def _load_manifests(self) -> Dict[Path, Dict[str, Any]]:
+        """The manifest of every discovered root: the effective one first, then
+        the most recently updated. A run several roots list belongs to the first
+        (as in :meth:`_locate_experiment`)."""
+        manifests = {self.root_log_dir: self._load_manifest()}
+        siblings = [d for d in self.discovered_root_dirs if d != self.root_log_dir]
+        for root in sorted(siblings, key=lambda d: (self._read_root_manifest_timestamp(d), str(d)), reverse=True):
+            try:
+                with open(root / "checkpoints" / "manifest.yaml", 'r') as f:
+                    manifests[root] = yaml.safe_load(f) or {}
+            except Exception as e:
+                logger.debug(f"Skipping unreadable manifest under sibling root {root}: {e}")
+        return manifests
+
+    @staticmethod
+    def _run_owners(manifests: Dict[Path, Dict[str, Any]]) -> Dict[str, Path]:
+        """``{run hash: the root it belongs to}``."""
+        owners: Dict[str, Path] = {}
+        for root, manifest in manifests.items():
+            for h in manifest.get('experiments') or {}:
+                owners.setdefault(h, root)
+        return owners
+
+    # What a manifest entry says about the run itself, not about its files here.
+    _RUN_DESCRIPTION = ('experiment_name', 'notes', 'merged_into', 'merged_from', 'merge_own_first_step', 'merged_at')
+
+    def _describe_in_every_root(self, manifests: Dict[Path, Dict[str, Any]], *hashes: str) -> set:
+        """Make every root listing one of the runs *hashes* say the same about it
+        as the root it belongs to: a run loaded from another root and trained on
+        is listed in both. Returns the roots whose manifest has to be written."""
+        owners = self._run_owners(manifests)
+        changed = set()
+        for h in hashes:
+            source = manifests[owners[h]]['experiments'][h]
+            for root, manifest in manifests.items():
+                here = manifest.get('experiments') or {}
+                if h not in here:
+                    continue
+                changed.add(root)
+                entry = here[h]
+                for key in self._RUN_DESCRIPTION:
+                    if key in source:
+                        entry[key] = source[key]
+                    else:
+                        entry.pop(key, None)
+                if entry.get('merged_from'):
+                    entry['merged_from'] = self._members_seen_from(here, entry['merged_from'], owners)
+        return changed
+
+    @staticmethod
+    def _members_seen_from(here: Dict[str, Any], members: List[Dict[str, Any]],
+                           owners: Dict[str, Path]) -> List[Dict[str, Any]]:
+        """The members of a merged run for the manifest listing the runs *here*:
+        one that is not among them names the root it is in (``root``)."""
+        out = []
+        for member in members:
+            member, h = dict(member), member.get('hash')
+            if h in here:
+                member.pop('root', None)
+            elif h in owners:
+                member['root'] = owners[h].name
+            out.append(member)
+        return out
+
+    def _write_manifests(self, manifests: Dict[Path, Dict[str, Any]]) -> None:
+        """Write several roots' manifests, or none of them."""
+        paths = [root / "checkpoints" / "manifest.yaml" for root in manifests]
+        before = {p: p.read_bytes() if p.exists() else None for p in paths}
+        try:
+            for root, manifest in manifests.items():
+                self._write_manifest(manifest, root)
+        except Exception:
+            for path, content in before.items():
+                if content is not None:
+                    path.write_bytes(content)
+            raise
 
     @_writes()
     def _update_manifest(self, exp_hash: str):
@@ -652,27 +846,36 @@ class CheckpointManager:
                     for info in manifest['experiments'].values()
                     if info.get('experiment_name')
                 }
+                # A run loaded from another root and trained on here is no new
+                # run: it stays what its own root says it is.
+                manifests = self._load_manifests()
+                owners = self._run_owners(manifests)
+                known = (manifests[owners[exp_hash]]['experiments'][exp_hash] or {}) if exp_hash in owners else {}
                 configured_name = (self.get_HP_snapshot() or {}).get('experiment_name')
-                experiment_name = configured_name or generate_experiment_name(
+                experiment_name = known.get('experiment_name') or configured_name or generate_experiment_name(
                     is_taken=lambda n: n in existing_names
                 )
                 manifest['experiments'][exp_hash] = {
                     'hp_hash': component_hashes.get('hp', exp_hash[0:8]),
                     'model_hash': component_hashes.get('model', exp_hash[8:16]),
                     'data_hash': component_hashes.get('data', exp_hash[16:24]),
-                    'created': datetime.now().isoformat(),
+                    'created': known.get('created') or datetime.now().isoformat(),
                     'last_used': datetime.now().isoformat(),
                     'latest_weight_checkpoint': None,
                     'latest_weight_step': None,
+                    **{key: known[key] for key in self._RUN_DESCRIPTION if key in known},
                     'experiment_name': experiment_name,
-                    'notes': self._take_new_run_note(exp_hash),
+                    'notes': known.get('notes') or '',
                 }
+                if known.get('merged_from'):
+                    manifest['experiments'][exp_hash]['merged_from'] = self._members_seen_from(
+                        manifest['experiments'], known['merged_from'], owners)
             else:
                 manifest['experiments'][exp_hash]['last_used'] = datetime.now().isoformat()
-                note = self._take_new_run_note(exp_hash)
-                if note:
-                    old = manifest['experiments'][exp_hash].get('notes') or ''
-                    manifest['experiments'][exp_hash]['notes'] = f"{old}\n{note}" if old else note
+            note = self._take_new_run_note(exp_hash)
+            if note:
+                old = manifest['experiments'][exp_hash].get('notes') or ''
+                manifest['experiments'][exp_hash]['notes'] = f"{old}\n{note}" if old else note
 
             manifest['latest_hash'] = exp_hash
             manifest['last_updated'] = datetime.now().isoformat()
@@ -816,7 +1019,8 @@ class CheckpointManager:
         if not target:
             return
         try:
-            self.load_state(target, load_model=load_model, load_config=load_config, load_data=load_data, force=force)
+            self.load_state(target, load_model=load_model, load_config=load_config, load_data=load_data, force=force,
+                            partial_ok=True)
         except Exception as e:
             logger.warning(f"Auto-resume failed for {target}: {e}")
 
@@ -1012,16 +1216,18 @@ class CheckpointManager:
 
         # A run merged into another is listed as part of that run (its
         # ``merged_from``), not on its own -- unless it is loaded again, in
-        # which case it is logging as itself and must stay reachable.
+        # which case it is logging as itself and must stay reachable, or that
+        # run is in another folder, which is not open here.
+        owners = self._run_owners(self._load_manifests())
         runs = [
             {'hash': h, **info, 'root': str(self.root_log_dir), 'is_current': h == self.current_exp_hash}
             for h, info in experiments.items()
-            if not info.get('merged_into') or h == self.current_exp_hash
+            if info.get('merged_into') not in owners or h == self.current_exp_hash
         ]
 
         # Multi-root: the other discovered roots' runs can be restored too
-        # (see _locate_experiment), so list them. Their manifests are only read;
-        # a run without a name is shown under its root's folder name.
+        # (see _locate_experiment), so list them. Nothing is backfilled in their
+        # manifests: a run without a name is shown under its root's folder name.
         listed = set(experiments)
         for root in self.discovered_root_dirs:
             if root == self.root_log_dir:
@@ -1033,7 +1239,7 @@ class CheckpointManager:
                 logger.debug(f"Skipping unreadable manifest under sibling root {root}: {e}")
                 continue
             for h, info in (sibling.get('experiments') or {}).items():
-                if h in listed or info.get('merged_into'):
+                if h in listed or (info.get('merged_into') in owners and h != self.current_exp_hash):
                     continue
                 listed.add(h)
                 runs.append({'hash': h, **info, 'experiment_name': info.get('experiment_name') or root.name,
@@ -1042,6 +1248,56 @@ class CheckpointManager:
 
         runs.sort(key=lambda x: x.get('last_used') or x.get('created') or '', reverse=True)
         return runs
+
+    @_writes()
+    def _record_unlisted_runs(self) -> None:
+        """Add to the manifest the runs that only left weight files.
+
+        Until v3.0.3 a run that changed while training (its model or data
+        registered after ``wl.start_training()``, a tag set without pausing)
+        saved its weights but was not recorded, so it could not be loaded."""
+        manifest = self._load_manifest()
+        experiments = manifest.setdefault('experiments', {})
+        latest: Dict[str, tuple] = {}
+        for path in self.models_dir.glob("*/*_step_*.pt"):
+            exp_hash = path.name.split("_step_", 1)[0]
+            step = self._extract_step_from_checkpoint_name(path.name)
+            if step is None or len(exp_hash) != 24 or exp_hash in experiments \
+                    or exp_hash[8:-8] != path.parent.name:
+                continue
+            if exp_hash not in latest or step > latest[exp_hash][0]:
+                latest[exp_hash] = (step, path)
+        for exp_hash, (step, path) in latest.items():
+            saved = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+            experiments[exp_hash] = {
+                'hp_hash': exp_hash[:8], 'model_hash': exp_hash[8:16], 'data_hash': exp_hash[16:],
+                'created': saved, 'last_used': saved,
+                'latest_weight_checkpoint': path.name, 'latest_weight_step': step,
+            }
+            logger.info(f"Run {exp_hash} had weights (step {step}) but was not listed: recorded")
+        if latest:
+            self._write_manifest(manifest)
+
+    @_writes()
+    def forget_unstarted_run(self, exp_hash: Optional[str]) -> None:
+        """Drop *exp_hash* from the manifest if it is a run opened before its
+        model existed (model hash ``00000000``) that trained nothing: no
+        weights, no signal. Anything else is left alone."""
+        if not exp_hash or exp_hash[8:-8] != "00000000":
+            return
+        manifest = self._load_manifest()
+        info = (manifest.get('experiments') or {}).get(exp_hash)
+        if info is None or info.get('latest_weight_checkpoint'):
+            return
+        signal_logger = self._history_logger()
+        if signal_logger is not None and hasattr(signal_logger, 'run_signal_segments') and any(
+                not str(s).startswith(self.SYSTEM_SIGNAL_PREFIXES)
+                for s, _lo, _hi in signal_logger.run_signal_segments(exp_hash)):
+            return
+        del manifest['experiments'][exp_hash]
+        if manifest.get('latest_hash') == exp_hash:
+            manifest['latest_hash'] = None
+        self._write_manifest(manifest)
 
     def rename_run(self, exp_hash: str, new_name: str) -> bool:
         """Rename a run's ``experiment_name`` in the manifest.
@@ -1064,20 +1320,16 @@ class CheckpointManager:
         if not new_name:
             return False
 
-        manifest = self._load_manifest()
-        experiments = manifest.get('experiments', {})
-        if exp_hash not in experiments:
+        if not self._edit_run(exp_hash, experiment_name=new_name):
             return False
-
-        experiments[exp_hash]['experiment_name'] = new_name
-        self._write_manifest(manifest)
 
         if exp_hash == self.current_exp_hash:
             try:
                 hp_name = ledgers.resolve_hp_name()
                 ledgers.set_hyperparam('experiment_name', new_name, name=hp_name)
                 updated_hp = self.get_HP_snapshot()
-                if updated_hp:
+                # A loaded run of another root keeps its config there.
+                if updated_hp and not self.is_of_another_root(exp_hash):
                     self.save_config(updated_hp)
             except Exception as e:
                 logger.warning(
@@ -1092,12 +1344,19 @@ class CheckpointManager:
         Manifest-only (not part of the experiment hash or the HP config
         snapshot); works identically for the current or a historical run.
         """
-        manifest = self._load_manifest()
-        experiments = manifest.get('experiments', {})
-        if exp_hash not in experiments:
+        return self._edit_run(exp_hash, notes=notes or '')
+
+    def _edit_run(self, exp_hash: str, **fields) -> bool:
+        """Set *fields* of a run's manifest entry, in the root it belongs to and
+        in any other listing it. False when no discovered root has it, or for a
+        viewer over that root (which writes to its own root only)."""
+        manifests = self._load_manifests()
+        root = self._run_owners(manifests).get(exp_hash)
+        if root is None or (self.read_only and root != self.root_log_dir):
             return False
-        experiments[exp_hash]['notes'] = notes or ''
-        self._write_manifest(manifest)
+        manifests[root]['experiments'][exp_hash].update(fields)
+        changed = {root} if self.read_only else self._describe_in_every_root(manifests, exp_hash)
+        self._write_manifests({r: manifests[r] for r in changed})
         return True
 
     # ------------------------------------------------------------------
@@ -1113,6 +1372,13 @@ class CheckpointManager:
     # ``merged_from``: ``[{hash, experiment_name, first_step, last_step,
     # merge_note, merged_at}]`` plus ``merge_own_first_step``, which is what
     # the UI draws the dashed bridge over a gap from.
+    #
+    # With several folders open, a run of any of them can be merged. Each run
+    # stays described by its own folder's manifest (a member of another folder
+    # than the kept run's names it: ``root``), while the rows are moved in this
+    # session's history only: the other folders' databases may be in use by a
+    # training. _sync_merged_history redoes, in whichever database is opened
+    # next, what the manifests say.
 
     # Signals of the machine, not of the training (the resource monitor's
     # resource/cpu/*, resource/memory/*, ...). They are sampled on a timer at
@@ -1169,12 +1435,23 @@ class CheckpointManager:
                 gaps.append((int(prev_last), int(nxt[1])))
         return gaps
 
+    def is_of_another_root(self, exp_hash: Optional[str]) -> bool:
+        """Whether run *exp_hash* belongs to another discovered root than the
+        one this session works in."""
+        located = self._locate_experiment(exp_hash) if exp_hash else None
+        return located is not None and located[0] != self.checkpoints_dir
+
+    def _run_info(self, exp_hash: str) -> Dict[str, Any]:
+        """The manifest entry of a run, whichever discovered root it is in."""
+        located = self._locate_experiment(exp_hash)
+        return ((located[1].get('experiments') or {}).get(exp_hash) or {}) if located else {}
+
     def run_merge_segments(self, exp_hash: str, info: Optional[Dict[str, Any]] = None) -> List[tuple]:
         """``[(hash, first_step, last_step)]`` of a merged run from its manifest
         entry, oldest first; the run's own, still-growing segment comes last
         with ``last_step`` -1. Empty for a run that was never merged."""
         if info is None:
-            info = (self._load_manifest().get('experiments') or {}).get(exp_hash) or {}
+            info = self._run_info(exp_hash)
         members = info.get('merged_from') or []
         if not members:
             return []
@@ -1194,8 +1471,7 @@ class CheckpointManager:
         """
         if step is None or not exp_hash:
             return exp_hash
-        info = (self._load_manifest().get('experiments') or {}).get(exp_hash) or {}
-        segments = self.run_merge_segments(exp_hash, info)
+        segments = self.run_merge_segments(exp_hash)
         if not segments:
             return exp_hash
         step = int(step)
@@ -1223,6 +1499,8 @@ class CheckpointManager:
             return
         if run_hash == self._edited_away_run:
             return   # saved before the edit; the live model is the edited one
+        if self._live_model_is_not_of(run_hash):
+            return
         info = (self._load_manifest().get('experiments') or {}).get(run_hash)
         if not info or info.get('merged_into'):
             return
@@ -1283,6 +1561,7 @@ class CheckpointManager:
                 f"[WARNING] {Path(skip).name if skip else 'The latest checkpoint'} of {exp_hash[:16]} does not fit "
                 f"its architecture ({str(cause).splitlines()[0][:200]}); restored step {step} instead ({path.name})")
             return step
+        self.load_failure = "none of its weight checkpoints fits its model"
         logger.error(
             f"[ERROR] Cannot restore the weights of {exp_hash[:16]}: none of its checkpoints fits its "
             f"architecture ({str(cause).splitlines()[0][:200]}). The architecture was restored, its weights were not.")
@@ -1350,6 +1629,46 @@ class CheckpointManager:
             return None
         return signal_logger
 
+    def _sync_merged_history(self) -> None:
+        """Make the curves follow the merges the manifests record.
+
+        A merge or a split moves rows in the database open at that moment. The
+        same runs' rows are also in the database of each run's own folder, and
+        in that of any folder that was opened together with it: brought up to
+        date here, when one of them is opened."""
+        signal_logger = self._history_logger()
+        if signal_logger is None or not hasattr(signal_logger, 'merged_histories'):
+            return
+        try:
+            manifests = self._load_manifests()
+            runs = {h: manifests[root]['experiments'][h] or {} for h, root in self._run_owners(manifests).items()}
+            for keeper, members in signal_logger.merged_histories().items():
+                # Also when the kept run's folder is not open: without it, its
+                # members are runs of their own here (see list_runs).
+                split = [h for h in members if h in runs
+                         and (runs[h].get('merged_into') != keeper or keeper not in runs)]
+                if split:
+                    signal_logger.split_run_histories(keeper, split)
+                    for h in split:
+                        signal_logger.remove_merge_notes(h)
+            for keeper, info in runs.items():
+                if info.get('merged_into'):
+                    continue    # its own members were handed over to that run
+                missing = []
+                for member in info.get('merged_from') or []:
+                    h = member.get('hash')
+                    steps = [hi for _, _, hi in signal_logger.run_segments(h)]
+                    # Trained on since, as a run of its own: left alone.
+                    if steps and h != self.current_exp_hash and max(steps) <= int(member.get('last_step', -1)):
+                        missing.append(member)
+                for member in missing:
+                    signal_logger.add_run_end_note(member['hash'], member.get('merge_note'),
+                                                   skip_prefixes=self.SYSTEM_SIGNAL_PREFIXES)
+                if missing:
+                    signal_logger.merge_run_histories(keeper, [m['hash'] for m in missing])
+        except Exception as e:
+            logger.warning(f"Could not bring the merged runs' curves up to date: {e}")
+
     def merge_runs(self, *hashes) -> Dict[str, Any]:
         """Merge two or more runs, no two of which trained the same steps.
 
@@ -1362,7 +1681,8 @@ class CheckpointManager:
         naming the run that continues it (and over how big a gap). Also refused
         when a run has no logged step, was already merged away, is the one
         currently loaded while it would be absorbed (it would keep logging under
-        its own hash), or in a read-only viewer.
+        its own hash), or in a read-only viewer. With several folders open, the
+        runs can be in any of them.
 
         Returns ``{"success", "message"}`` plus, on success, ``merged_hash``,
         ``absorbed_hashes``, ``gaps``, ``notes`` ({absorbed: note}) and ``note``
@@ -1383,8 +1703,9 @@ class CheckpointManager:
         if len(set(wanted)) != len(wanted):
             return refuse("A run can't be merged with itself.")
 
-        manifest = self._load_manifest()
-        experiments = manifest.setdefault('experiments', {})
+        manifests = self._load_manifests()
+        owners = self._run_owners(manifests)
+        experiments = {h: manifests[root]['experiments'][h] for h, root in owners.items()}
 
         def label(h: str) -> str:
             name = (experiments.get(h) or {}).get('experiment_name') or ''
@@ -1394,7 +1715,7 @@ class CheckpointManager:
 
         for h in wanted:
             if h not in experiments:
-                return refuse(f"Run {h} is not recorded under this experiment root.")
+                return refuse(f"Run {h} is not recorded under {self.given_root_log_dir}.")
             if experiments[h].get('merged_into'):
                 return refuse(f"Run {label(h)} was already merged into {label(experiments[h]['merged_into'])}.")
 
@@ -1482,11 +1803,16 @@ class CheckpointManager:
         for m in members:
             if m['hash'] in experiments:
                 experiments[m['hash']]['merged_into'] = keeper
-        if manifest.get('latest_hash') in {m['hash'] for m in members}:
-            manifest['latest_hash'] = keeper
+        changed = self._describe_in_every_root(
+            manifests, keeper, *(m['hash'] for m in members if m['hash'] in owners))
+        # In another folder, a member stays the latest run of its own.
+        for root in changed:
+            if (keeper in manifests[root]['experiments']
+                    and manifests[root].get('latest_hash') in {m['hash'] for m in members}):
+                manifests[root]['latest_hash'] = keeper
 
         try:
-            self._write_manifest(manifest)
+            self._write_manifests({root: manifests[root] for root in changed})
         except Exception as e:
             # Put the history back so the manifest and the curves agree.
             signal_logger.split_run_histories(keeper, absorbed)
@@ -1520,16 +1846,20 @@ class CheckpointManager:
         if self.read_only:
             return refuse("This is a read-only viewer: runs can't be split here.")
         exp_hash = str(exp_hash or '').strip()
-        manifest = self._load_manifest()
-        experiments = manifest.setdefault('experiments', {})
-        info = experiments.get(exp_hash)
+        manifests = self._load_manifests()
+        owners = self._run_owners(manifests)
+        info = manifests[owners[exp_hash]]['experiments'][exp_hash] if exp_hash in owners else None
         if not info:
-            return refuse(f"Run {exp_hash} is not recorded under this experiment root.")
+            return refuse(f"Run {exp_hash} is not recorded under {self.given_root_log_dir}.")
         if info.get('merged_into'):
             return refuse(f"Run {exp_hash} is part of merged run {info['merged_into']}; split that one.")
         members = info.get('merged_from') or []
         if not members:
             return refuse(f"Run {exp_hash} is not a merged run.")
+        elsewhere = sorted({m['root'] for m in members if m.get('root') and m.get('hash') not in owners})
+        if elsewhere:
+            return refuse(f"Run {exp_hash} is merged with runs of {', '.join(elsewhere)}, which is not open here: "
+                          "open the folder holding both to split it.")
 
         signal_logger = self._history_logger()
         if signal_logger is None:
@@ -1545,6 +1875,8 @@ class CheckpointManager:
             signal_logger.remove_point_note_text(m.get('hash'), m.get('merge_note'))
 
         for m in members:
+            root = owners.setdefault(m['hash'], owners[exp_hash])
+            experiments = manifests[root]['experiments']
             entry = experiments.get(m['hash'])
             if entry is None:  # manifest entry lost since the merge: rebuild a minimal one
                 entry = experiments[m['hash']] = {
@@ -1558,7 +1890,8 @@ class CheckpointManager:
             entry.pop('merged_into', None)
         for key in ('merged_from', 'merge_own_first_step', 'merged_at'):
             info.pop(key, None)
-        self._write_manifest(manifest)
+        changed = self._describe_in_every_root(manifests, exp_hash, *member_hashes)
+        self._write_manifests({root: manifests[root] for root in changed})
 
         logger.info(f"Split run {exp_hash} back into {member_hashes} ({moved.get('rows', 0)} history rows)")
         return {
@@ -1686,6 +2019,14 @@ class CheckpointManager:
             _last_time_loaded=self._last_time_loaded
         )
 
+        # The current run (a restored one) has a model or data this session does
+        # not wrap: what is trained from here on is not that run.
+        for component, snapshot in (('model', model_snapshot), ('data', data_snapshot)):
+            if (snapshot is None and not self._session_wraps(component)
+                    and not segment_is_unwrapped(component, self.hash_generator.get_hash(component))):
+                has_changed = True
+                changed_components.add(component)
+
         if not has_changed and not force:
             return self.current_exp_hash, False, set()
 
@@ -1716,6 +2057,9 @@ class CheckpointManager:
                 self._write_edit_notes(old_hash, new_hash)
             self.current_exp_hash = new_hash
             self.previous_exp_hash = old_hash
+            if old_hash and old_hash != new_hash:
+                # Once new points go to the new hash (the resource monitor logs on a timer)
+                self._adopt_early_history(old_hash, new_hash)
             # A setting changed while continuing a restored run: the new run
             # carries on the same model, under the model hash it just took.
             if continuing and self._continued_run:
@@ -1754,7 +2098,9 @@ class CheckpointManager:
                 self._pending_config = hp_snapshot
                 self._pending_data_state = data_snapshot
                 self._has_pending_changes = True
-                self._pending_components = changed_components
+                # Added to what is already pending: a discard waiting to be saved
+                # must not be dropped because a setting changes after it.
+                self._pending_components = self._pending_components | changed_components
                 logger.info(f"Changes pending (not dumped yet): {changed_components}")
 
             # Save manager state
@@ -1937,12 +2283,15 @@ class CheckpointManager:
             should_save_weights = True
 
         if 'data' in changed_components and dump_data_state:
-            logger.info("Dumping data snapshot...")
-            self.save_data_snapshot()
+            if self._session_wraps('data'):
+                logger.info("Dumping data snapshot...")
+                self.save_data_snapshot()
             should_save_weights = True
 
         # Save weights whenever any component changes to preserve complete state
-        if should_save_weights and (dump_model_state or dump_optimizer_state):
+        if should_save_weights and not self._session_wraps('model'):
+            logger.info("No model wrapped: this run is saved without weights")
+        elif should_save_weights and (dump_model_state or dump_optimizer_state):
             try:
                 # Get model from ledger if not provided
                 if weights_model is None:
@@ -2117,9 +2466,17 @@ class CheckpointManager:
         if model is None:
             model = get_model()
 
-        if model is None:
+        if model == None:  # noqa: E711 -- also an empty ledger Proxy: no model was wrapped
             logger.error("No model available to checkpoint")
             return None
+
+        # The current run has no model but this session does (a run restored from
+        # a script that wrapped none, or a hash taken before the model was
+        # wrapped): these weights are not that run's, they start their own.
+        if self._live_model_is_not_of(self.current_exp_hash):
+            self.update_experiment_hash()
+            if not self._live_model_is_not_of(self.current_exp_hash):
+                self.save_pending_changes()
 
         # Determine step
         self._step_counter = model.get_age() if step is None else step
@@ -2132,6 +2489,9 @@ class CheckpointManager:
             'exp_hash': self.current_exp_hash,
             'rng_state': capture_rng_state(), # Capture RNG state for reproducible training
         }
+        model_spec = _describe_model(model)
+        if model_spec is not None:
+            checkpoint['model_spec'] = model_spec
 
         # Capture dataloader iteration state(s) for reproducible resume (support multiple loaders)
         try:
@@ -2306,7 +2666,7 @@ class CheckpointManager:
         if self._pending_previous_architecture is not None:
             return
         model_hash = self.current_exp_hash[8:-8]
-        if self._architecture_file(model_hash).exists():
+        if self._architecture_file(model_hash).exists() or _describe_model(model) is not None:
             return
         try:
             self._pending_previous_architecture = (model_hash, self._serialize_architecture(model))
@@ -2382,6 +2742,10 @@ class CheckpointManager:
             logger.debug(f"Architecture already saved for {self.current_exp_hash[8:-8]}")
             return arch_file
 
+        # Its weights checkpoints already say how to rebuild it.
+        if _describe_model(model) is not None:
+            return None
+
         # Remove links to lock objects in the model
         if hasattr(model, 'guard_training_context'):
             del model.guard_training_context
@@ -2389,8 +2753,8 @@ class CheckpointManager:
             del model.guard_testing_context
 
         # Save
+        tmp_arch_file = arch_file.with_name(arch_file.name + '.tmp')
         try:
-            tmp_arch_file = arch_file.with_suffix(arch_file.suffix)
 
             # Try dill first (better for custom classes)
             if dill is not None:
@@ -2415,6 +2779,8 @@ class CheckpointManager:
             return arch_file
         except Exception as e:
             import traceback
+            # Not left half-written: it would be taken for this model's architecture.
+            tmp_arch_file.unlink(missing_ok=True)
             logger.error(f"Failed to save model architecture: {e}")
             logger.debug(f"Full traceback:\n{traceback.format_exc()}")
             return None
@@ -2513,7 +2879,8 @@ class CheckpointManager:
         try:
             # Get dataframe manager
             dfm = ledgers.get_dataframe()
-            if dfm is None:
+            if dfm == None:  # noqa: E711 -- also an empty ledger Proxy: no data was wrapped
+                logger.info("No data wrapped: no data snapshot to save")
                 return None
 
             # Trigger H5 flush to parent directory (shared)
@@ -3030,6 +3397,11 @@ class CheckpointManager:
                   newest ``*_dataframe.parquet`` export (if load_data=True)
                 - 'data_arrays': That root's arrays.h5 (predictions), if any
                 - 'loaded_components': Set of components that were loaded
+                - 'skipped': {component: reason}, what this run did not wrap or
+                  never saved: there is nothing to load, which is no error
+                - 'failed': {component: reason}, what this run saved but could
+                  not be read back (a file is missing or damaged)
+                - 'found': Whether the hash is recorded at all
                 - 'exp_hash': The experiment hash that was loaded
         """
         result = {
@@ -3041,6 +3413,9 @@ class CheckpointManager:
             'data_arrays': None,
             'rng_state': None,
             'loaded_components': set(),
+            'skipped': {},
+            'failed': {},
+            'found': False,
             'exp_hash': exp_hash
         }
 
@@ -3061,10 +3436,11 @@ class CheckpointManager:
         data_base = checkpoints_dir / "data"
         if checkpoints_dir != self.checkpoints_dir:
             logger.info(f"Hash {exp_hash[:16]} belongs to sibling root {checkpoints_dir.parent}; loading it from there")
+        result['found'] = True
         exp_info = manifest['experiments'][exp_hash]
-        target_hp_hash = exp_info.get('hp_hash')
-        target_model_hash = exp_info.get('model_hash')
-        target_data_hash = exp_info.get('data_hash')
+        target_hp_hash = exp_info.get('hp_hash') or exp_hash[:8]
+        target_model_hash = exp_info.get('model_hash') or exp_hash[8:-8]
+        target_data_hash = exp_info.get('data_hash') or exp_hash[-8:]
 
         # Get current component hashes
         current_hashes = self.hash_generator.get_component_hashes()
@@ -3076,6 +3452,24 @@ class CheckpointManager:
         logger.info(f"Loading checkpoint {exp_hash[:16]}...")
         logger.info(f" Target: HP={target_hp_hash} MODEL={target_model_hash} DATA={target_data_hash}")
         logger.info(f" Current: HP={current_hp_hash} MODEL={current_model_hash} DATA={current_data_hash}")
+
+        # What this run did not wrap was never saved: skip it, whatever this
+        # session has wrapped stays as it is.
+        # (Unless it did save some under zeros: a model or a config that could not
+        # be hashed got that segment as well, and is still to be loaded.)
+        config_file = hp_base / exp_hash[:8] / f"{exp_hash[:8]}_config.yaml"
+        if (load_model or load_weights) and segment_is_unwrapped('model', target_model_hash):
+            load_model = False
+            if not (exp_info.get('latest_weight_checkpoint')
+                    or self._select_weight_checkpoint_file(exp_hash, models_dir=models_base)):
+                load_weights = False
+                result['skipped']['model'] = "this run wrapped none"
+        if (load_config and segment_is_unwrapped('hp', target_hp_hash)
+                and not (target_hp_hash == UNWRAPPED_HASH and config_file.exists())):
+            load_config = False
+            result['skipped']['hyperparameters'] = "this run wrapped none"
+        for name, why in result['skipped'].items():
+            logger.info(f" [-] No {name} to load: {why}")
 
         # Load model architecture if different, or load only RNG state for reproducibility if model hash is unchanged
         model_rng_loaded = False
@@ -3169,6 +3563,8 @@ class CheckpointManager:
                 if checkpoint_path.exists():
                     checkpoint_file_to_load = checkpoint_path
                     logger.debug(f" Using weight checkpoint from manifest: {manifest_weight_checkpoint}")
+                else:
+                    logger.warning(f" [WARNING] {manifest_weight_checkpoint} is missing; looking for an older one of this run")
 
             # Fallback: scan for weight files (old behavior for backward compatibility)
             if checkpoint_file_to_load is None:
@@ -3188,12 +3584,6 @@ class CheckpointManager:
                     result['loaded_components'].add('weights')
                     step = result['weights'].get('step', 0)
 
-                    # Bring the projection back to the same moment as these
-                    # weights (see _save_projection_sidecar). Without it the
-                    # restored model's features would be read through an
-                    # encoder trained on a later one.
-                    if self._load_projection_sidecar(checkpoint_file_to_load):
-                        result['loaded_components'].add('projection')
                     self._last_loaded_checkpoint_file = checkpoint_file_to_load
 
                     # Extract RNG state from model checkpoint if available
@@ -3219,27 +3609,40 @@ class CheckpointManager:
                         logger.debug(f" [OK] Found dataloader iteration state(s): {iter_state_map}")
                 except Exception as e:
                     logger.error(f" [ERROR] Failed to load weights: {e}")
+                    result['failed']['weights'] = f"could not read {checkpoint_file_to_load} ({e})"
                 self._last_time_loaded = time.time()
+            elif manifest_weight_checkpoint:
+                logger.error(f" [ERROR] Weights file not found: {model_dir / manifest_weight_checkpoint}")
+                result['failed']['weights'] = f"file not found, {model_dir / manifest_weight_checkpoint}"
             else:
                 logger.warning(f" [WARNING] No weight files found for {exp_hash[8:-8]}")
+                result['skipped']['weights'] = "none were saved for this run"
 
         # Load config if different
         if load_config and (target_hp_hash != current_hp_hash or force):
-            hp_dir = hp_base / exp_hash[:8]
-            config_file = hp_dir / f"{exp_hash[:8]}_config.yaml"
-
             if config_file.exists():
                 try:
                     with open(config_file, 'r') as f:
                         config_data = yaml.safe_load(f)
-                    result['config'] = config_data.get('hyperparameters', config_data)
-                    result['loaded_components'].add('config')
-                    logger.info(f" [OK] Loaded config (hash changed)")
+                    config = config_data.get('hyperparameters', config_data)
+                    if config_is_unwrapped(config):
+                        # Only what WeightsLab keeps there itself (is_training ...)
+                        logger.info(" [-] No hyperparameters to load: this run wrapped none")
+                        result['skipped']['hyperparameters'] = "this run wrapped none"
+                    else:
+                        result['config'] = config
+                        result['loaded_components'].add('config')
+                        logger.info(f" [OK] Loaded config (hash changed)")
                 except Exception as e:
                     logger.error(f" [ERROR] Failed to load config: {e}")
-            else:
+                    result['failed']['hyperparameters'] = f"could not read {config_file} ({e})"
+            elif not self._dump_enabled('dump_config_state'):
                 logger.warning(f" [WARNING] Config file not found: {config_file}")
-        else:
+                result['skipped']['hyperparameters'] = "not saved, dump_config_state is off"
+            else:
+                logger.error(f" [ERROR] Config file not found: {config_file}")
+                result['failed']['hyperparameters'] = f"file not found, {config_file}"
+        elif load_config:
             logger.info(f" [-] Config unchanged, using current config")
 
         # Load data snapshot if different, or if only RNG state changed (for reproducibility)
@@ -3279,16 +3682,28 @@ class CheckpointManager:
                         logger.info(f" [-] Data state unchanged, using current data")
                 except Exception as e:
                     logger.error(f" [ERROR] Failed to load data snapshot: {e}")
+                    result['failed']['data'] = f"could not read {json_file} ({e})"
             elif self.read_only or checkpoints_dir != self.checkpoints_dir:
                 logger.info(f" [-] No data snapshot for {exp_hash[-8:]}; the run's per-sample store is used")
-            else:
+            elif segment_is_unwrapped('data', target_data_hash):
+                logger.info(" [-] No data state to load: this run wrapped none")
+                result['skipped']['data'] = "this run wrapped none"
+            elif not load_data_snapshot:
+                logger.info(" [-] Data state unchanged, using current data")
+            elif not self._dump_enabled('dump_data_state'):
                 logger.warning(f" [WARNING] Data snapshot file not found: {json_file}")
+                result['skipped']['data'] = "not saved, dump_data_state is off"
+            else:
+                logger.error(f" [ERROR] Data snapshot file not found: {json_file}")
+                result['failed']['data'] = f"file not found, {json_file}"
 
             # The snapshot only holds sample ids, tags and discards. The rest of a
             # sibling root's per-sample stats (last signal values, predictions...)
             # lives in its own data store, which this root never loaded. A viewer
-            # (read-only) loaded none of them, its effective root's included.
-            if self.read_only or checkpoints_dir != self.checkpoints_dir:
+            # (read-only) loaded none of them, its effective root's included, and
+            # a session showing another root's run has put this one's aside.
+            if (self.read_only or checkpoints_dir != self.checkpoints_dir
+                    or getattr(ledgers.get_dataframe(), 'store_held', False) is True):
                 store = self._find_data_store(checkpoints_dir.parent)
                 if store is not None:
                     result['data_store'] = store
@@ -3296,6 +3711,14 @@ class CheckpointManager:
                     result['data_arrays'] = arrays if arrays.is_file() else None
                     result['loaded_components'].add('data_store')
                     logger.info(f" [OK] Per-sample state of {checkpoints_dir.parent.name}: {store.name}")
+
+        # Bring the projection back to the same moment as these weights (see
+        # _save_projection_sidecar). Without it the restored model's features
+        # would be read through an encoder trained on a later one. Last, as it
+        # acts on the live projection: a run that can't be loaded changes nothing.
+        if 'weights' in result['loaded_components'] and not result['failed']:
+            if self._load_projection_sidecar(self._last_loaded_checkpoint_file):
+                result['loaded_components'].add('projection')
 
         logger.info(f"Loaded components: {result['loaded_components']}")
         return result
@@ -3332,7 +3755,8 @@ class CheckpointManager:
         try:
             dfm = ledgers.get_dataframe()
             lg = ledgers.get_logger()
-            if dfm is None or lg is None or not hasattr(lg, 'get_per_sample_state_at_step'):
+            # == None: also an empty ledger Proxy, i.e. no data was wrapped
+            if dfm == None or lg is None or not hasattr(lg, 'get_per_sample_state_at_step'):  # noqa: E711
                 return 0
 
             state = lg.get_per_sample_state_at_step(step, exp_hash=exp_hash)
@@ -3355,6 +3779,22 @@ class CheckpointManager:
             logger.warning(f"Could not rewind per-sample state to step {step}: {e}")
             return 0
 
+    def _rebuild_described_model(self, checkpoint_data: Dict[str, Any]) -> None:
+        """Another model than the live one: rebuild it from the description its
+        weights checkpoint carries (register_model_spec).
+
+        Not part of load_checkpoint, which only reads: building it replaces
+        parts of the live training (Ultralytics' EMA shadow, its hooks), and a
+        load that ends up refused must leave those alone."""
+        spec = (checkpoint_data.get('weights') or {}).get('model_spec')
+        if not spec or checkpoint_data.get('model') is not None or _MODEL_SPEC is None:
+            return
+        rebuilt = _MODEL_SPEC[1](spec)
+        if rebuilt is not None:
+            checkpoint_data['model'] = rebuilt
+            checkpoint_data['loaded_components'].add('model')
+            logger.info(f" [OK] Rebuilt the model of {str(checkpoint_data.get('exp_hash'))[:16]} from its checkpoint")
+
     def load_state(
         self,
         exp_hash: str,
@@ -3365,6 +3805,7 @@ class CheckpointManager:
         load_data: bool = True,
         load_logger: bool = True,
         target_step: Optional[int] = None,
+        partial_ok: bool = False,
     ) -> bool:
         """
             Load and apply a complete checkpoint state by experiment hash.
@@ -3375,16 +3816,38 @@ class CheckpointManager:
             - Updates dataframe manager with loaded data
             - Updates current experiment hash
 
+            Only what both the run and this session wrapped is applied: a run
+            saved without hyperparameters, model or data ("00000000" in its hash)
+            leaves the live ones alone, and what this session does not wrap is
+            not put into it. Neither is a failure. A component the run did save,
+            but whose files are missing or damaged, is one: nothing is applied
+            then. ``last_load_report`` / :meth:`describe_last_load` say which.
+
             Args:
                 exp_hash: The 24-byte experiment hash to load and apply
                 force: If True, force reload of all components regardless of hash comparison
+                partial_ok: Apply what can be read even if the run's other files
+                    are missing or damaged (auto-resume at start-up, viewers)
 
             Returns:
                 bool: True if state was successfully loaded and applied
         """
+        report = self.last_load_report = {'loaded': set(), 'skipped': {}, 'failed': {}, 'refused': False}
+        # Errors of this load only: one that failed must not make the next fail.
+        self.error_loading_checkpoint = []
+
         logger.info(f"\n{'='*60}")
         logger.info(f"Loading and applying state: {exp_hash[:16]}...")
         logger.info(f"{'='*60}")
+
+        self.load_failure = ""   # why it failed, for the user who asked
+
+        # A point logged before everything was wrapped: load the run it belongs to.
+        if not partial_ok and self._locate_experiment(exp_hash) is None:
+            became = self._run_an_early_hash_became(exp_hash)
+            if became:
+                logger.info(f"{exp_hash} was used before everything was wrapped; loading run {became}, which it belongs to")
+                report['became'] = exp_hash = became
 
         # A step on a merged run's curve may belong to a run merged into it,
         # whose weight files are still saved under that run's own hash.
@@ -3397,6 +3860,12 @@ class CheckpointManager:
         # A viewer that wraps no model has nothing to put weights into.
         if self.read_only and not self._has_registered_model():
             load_model = load_weights = False
+
+        # Settings this script does not wrap (it reads its own) are not replaced.
+        if load_config and not self._session_wraps('hp'):
+            load_config = False
+            report['skipped']['hyperparameters'] = "this session wraps none"
+            logger.info("Hyperparameters not loaded: this session wraps none")
 
         # Leaving the current run for another one: keep its final weights, so
         # it can be loaded back where it stopped (see _save_run_end).
@@ -3414,9 +3883,52 @@ class CheckpointManager:
             target_step=target_step,
             force=force
         )
-        if not checkpoint_data['loaded_components']:
-            logger.warning("No components were loaded")
+        report['loaded'] = checkpoint_data['loaded_components']
+        report['skipped'].update(checkpoint_data.get('skipped') or {})
+        report['failed'] = checkpoint_data.get('failed') or {}
+
+        # Weights or data for a session that wraps no model or no data (or, at
+        # start-up, not yet: wrapping them loads their own state).
+        for name, component in (('weights', 'model'), ('data', 'data')):
+            if self._session_wraps(component) or component == 'model' and 'model' in report['loaded']:
+                continue
+            if name in report['loaded'] or name in report['failed']:
+                report['loaded'].discard(name)
+                report['failed'].pop(name, None)
+                report['skipped'][component] = "this session wraps none"
+                logger.log(logging.DEBUG if partial_ok else logging.INFO,
+                           f"The run's {name} not applied: no {component} is wrapped in this session")
+
+        if not checkpoint_data.get('found', True):
+            report['failed']['run'] = "not recorded under this experiment root"
+            report['refused'] = True
             return False
+        # Neither wrapped by the run nor by this session: nothing to tell.
+        for name, component, segment in (('hyperparameters', 'hp', exp_hash[:8]), ('model', 'model', exp_hash[8:16]),
+                                         ('data', 'data', exp_hash[16:24])):
+            if segment_is_unwrapped(component, segment) and not self._session_wraps(component):
+                report['skipped'].pop(name, None)
+        if report['failed'] and not (partial_ok or self.read_only):
+            report['refused'] = True
+            logger.error(f"[ERROR] Run {exp_hash} not loaded: {self.describe_last_load()}")
+            return False
+        if not report['loaded'] and 'weights' in report['skipped'] and not partial_ok:
+            # It had a model, and nothing of what it saved can be restored.
+            logger.warning("No components were loaded")
+            report['failed']['weights'] = report['skipped'].pop('weights')
+            report['refused'] = True
+            return False
+
+        if load_model and 'weights' in report['loaded']:
+            try:
+                self._rebuild_described_model(checkpoint_data)
+            except Exception as e:
+                logger.error(f"[ERROR] The model of run {exp_hash} could not be rebuilt: {e}")
+                report['failed']['model'] = str(e)
+                if not (partial_ok or self.read_only):
+                    report['refused'] = True
+                    return False
+                report['loaded'].discard('weights')
 
         # Model age the restore lands on, for the per-sample rewind below.
         applied_step = None
@@ -3520,6 +4032,7 @@ class CheckpointManager:
                             load_data=False,
                             force=True
                         )
+                        self._rebuild_described_model(model_data)
 
                         if not model_data['loaded_components']:
                             logger.warning("No components were loaded")
@@ -3530,6 +4043,9 @@ class CheckpointManager:
                             # Registering None here used to "succeed" and leave the
                             # ledger without a model: the next forward of the
                             # training loop died with "Proxy target not set".
+                            self.load_failure = (
+                                "its weights are those of another model, and nothing was saved to rebuild "
+                                f"that model ({str(weights_error).splitlines()[0][:200]})")
                             logger.error(
                                 f"[ERROR] Cannot restore {exp_hash[:16]}: its weights do not fit the current "
                                 "model (the architecture changed since, e.g. neurons were added or pruned) "
@@ -3577,6 +4093,14 @@ class CheckpointManager:
                 logger.error(f"[ERROR] Failed to apply config: {e}")
                 self.error_loading_checkpoint.append('config') if 'config' not in self.error_loading_checkpoint else None # Reset first_time to allow future auto-resume attempts if config application failed
 
+        # What is saved is this root's per-sample state: while a run of another
+        # root is shown, nothing is. Resuming saves again (see PauseController):
+        # what is trained then is this root's.
+        dfm = ledgers.get_dataframe() if load_data and not self.read_only else None
+        of_another_root = self.is_of_another_root(exp_hash)
+        if of_another_root and dfm != None and hasattr(dfm, 'hold_store'):  # noqa: E711 (ledger proxy)
+            dfm.hold_store()
+
         # Multi-root: load the sibling run's per-sample stats first, so the
         # checkpoint's own tags and discards (the snapshot below) apply on top
         if checkpoint_data.get('data_store') is not None:
@@ -3605,12 +4129,14 @@ class CheckpointManager:
 
                         # Merge only the checkpoint-specific columns (tags, discarded)
                         # This updates existing rows without replacing all data
-                        dfm.upsert_df(snapshot_df, force_flush=True)
-                        logger.info(f"[OK] Applied data snapshot ({len(snapshot_df)} rows)")
+                        rows = dfm.apply_snapshot(snapshot_df)
+                        logger.info(f"[OK] Applied data snapshot ({rows} of {len(snapshot_df)} rows)")
                 self.error_loading_checkpoint.remove('data') if 'data' in self.error_loading_checkpoint else None
             except Exception as e:
                 logger.error(f"[ERROR] Failed to apply data: {e}")
                 self.error_loading_checkpoint.append('data') if 'data' not in self.error_loading_checkpoint else None # Reset first_time to allow future auto-resume attempts if data application failed
+        if not of_another_root and getattr(dfm, 'store_held', False) is True:
+            dfm.release_store()
 
         # Restore RNG state if provided and not already restored
         if checkpoint_data.get('rng_state') and not self.read_only:  # a viewer's generators are its own
@@ -3736,6 +4262,11 @@ class CheckpointManager:
                 self._view_loaded = True
                 self._show_experiment_name(exp_info.get('experiment_name')
                                            or (located[0].parent.name if located else None))
+            elif not partial_ok:
+                # The saved configuration is shared by the runs with these
+                # hyperparameters: its name may be another run's. Not at start-up
+                # (partial_ok): the script names the runs it is about to train.
+                self._show_experiment_name(exp_info.get('experiment_name'))
             self._run_experiment_load_hooks(exp_hash, located[0].parent if located else self.root_log_dir)
             logger.info(f"\n[OK] Successfully loaded and applied state: {exp_hash[:16]}")
         else:
@@ -3774,7 +4305,7 @@ class CheckpointManager:
 
     @staticmethod
     def _show_experiment_name(name: Optional[str]) -> None:
-        """Show the loaded run's name as the viewer's experiment name (UI header)."""
+        """Show the loaded run's name as the experiment name (UI header)."""
         if not name:
             return
         try:
