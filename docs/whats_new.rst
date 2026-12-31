@@ -19,6 +19,60 @@ list lives.
    time? Start at :doc:`quickstart`.
 
 .. card::
+   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.4
+   :class-card: wl-release-card
+
+   .. rst-class:: wl-release-date
+
+   December 31, 2026
+
+   .. rst-class:: wl-release-version
+
+   v3.0.4
+
+   - `PR #359 <https://github.com/GrayboxTech/weightslab/pull/359>`__
+
+     Found by the Studio's Ultralytics browser tests on ``main``, just before 3.0.4
+     went to PyPI. The release run was cancelled; nothing was published.
+
+     **Problem**
+
+     Open the Studio before the script has its data, as ``wl.serve()`` does with
+     Ultralytics, and the grid could show every cell without its image. Reloading the
+     page did not reliably help. The server looks the live data loaders up every 5
+     seconds at most.
+
+     *Full description in the pull request.*
+
+   - `PR #357 <https://github.com/GrayboxTech/weightslab/pull/357>`__
+
+     Studio twin: https://github.com/GrayboxTech/weights_studio/pull/179
+
+     **Changes**
+
+     - **1. OpenCode v2 next to v1** (#353, fixes #352)
+     - The server's version is detected, and the user's own ``opencode`` comes first;
+       the managed version is now 2.6.7.
+     - A small change to when the existing UI start ping is sent; see the commit
+       message. **2. Runs that wrap only some of hyperparameters, model, data** (#354)
+     - Every combination lists, loads, resumes, merges and splits.
+
+     *Full description in the pull request.*
+
+   - `PR #351 <https://github.com/GrayboxTech/weightslab/pull/351>`__
+
+     **Problem**
+
+     With the Projection board following the Data board (Overview), narrowing the Data
+     board did not narrow the cloud. A plot's **Highlight Step Batch** (64 samples)
+     left the projection unchanged, and the backend logged: ```` GetProjection: Error
+     in GetProjection: cannot do a non-empty take from an empty axes.
+     projection_service.py respond -> _sample_ids_at -> index.take(rows) IndexError:
+     cannot do a non-empty take from an empty axes. ````
+
+     *Full description in the pull request.*
+
+.. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.3
    :class-card: wl-release-card
 
@@ -30,22 +84,52 @@ list lives.
 
    v3.0.3
 
-   - `PR #350 <https://github.com/GrayboxTech/weightslab/pull/350>`__
+   Welcome to **WeightsLab v3.0.3**, a patch release on top of v3.0.2 for the
+   Projection board, the plots board, and a clean Ctrl+C.
+   `` …
+   pip install -U weightslab # or: uv pip install -U weightslab --torch-backend=auto
+   `` …
 
-     Backend twin of GrayboxTech/weights_studio#174 (UI v3.0.3).
+   **✨ New**
 
-     **Changes**
+   - **Projection multi-pick:** Ctrl/Shift/Alt-click points to pick several;
+     right-click one to open them in the Data board.
 
-     - **1. ``__restore_all_discarded__`` edit**
-       (``trainer/services/data_service.py``)
-     - ``EditDataSample`` with ``stat_name="__restore_all_discarded__"`` sets
-       ``discarded=False`` on every discarded sample in the whole ledger, including
-       samples outside the current view. The per-sample ``discarded`` edit can only
-       reach the ids the UI has loaded.
-     - It handles a categorical ``origin`` column (``groupby(..., observed=True)``,
-       empty groups skipped).
+   - **Restore all discarded:** one action in the Studio brings every discarded sample
+     back into training.
 
-     *Full description in the pull request.*
+   - **Your own legend colours:** click a class's swatch in the projection legend to
+     choose its colour, right-click for the default. Kept per colour column.
+
+
+   **🛠 Fixes**
+
+   - **Projection colours stay put when you zoom:** a numeric colour column (e.g.
+     train loss) is coloured over its range across all samples, so zooming in no
+     longer re-stretches the colours or the legend's min/max.
+
+   - **Clear selection sticks:** lassoed points no longer come back highlighted after
+     Clear (a selection from before a reload, or a refresh in flight when you
+     clicked).
+
+   - **Projection legend scrolls:** a column with many classes lists them all, in a
+     scrollable legend.
+
+   - **Plots board resizes freely:** with no board under it (or the Data board
+     minimized), it can grow into the free room instead of stopping at the shared cap.
+
+   - **Merged plots:** no step notes on a merged plot; the merge button's icon is
+     centred.
+
+   - **Projection registry under the live root:** projection prefixes are registered
+     under the run's live log directory, so a copied run no longer writes its registry
+     into the original folder.
+
+   - **Quiet Ctrl+C:** stopping a script no longer prints "cannot schedule new futures
+     after shutdown" from the gRPC thread, an IPython exit traceback, or (Windows)
+     ``forrtl: error (200)``. Main PR: `#350
+     <https://github.com/GrayboxTech/weightslab/pull/350>`__, with the Weights Studio
+     changes (#174) bundled in the package.
 
 .. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.2
@@ -374,110 +458,6 @@ list lives.
 
      Add Opencode binary forgotten in v2
 
-.. card::
-   :link: https://github.com/GrayboxTech/weightslab/releases/tag/v2.0.0
-   :class-card: wl-release-card
-
-   .. rst-class:: wl-release-date
-
-   August 21, 2026
-
-   .. rst-class:: wl-release-version
-
-   v2.0.0
-
-
-   **What's New ?**
-
-
-   **New Features**
-
-   - **Runs management**, unified UI to browse, organize, rename, and inspect
-     experiment runs.
-
-   - **Error bands & outlier highlighting**, curves now display statistical bands and
-     visually emphasize anomalous steps.
-
-   - **Relabelling export**, export tagged/annotated data to external tools (CVAT, V7,
-     etc.) for downstream relabelling workflows.
-
-   - **Integrated OpenCode Agent**, full agent loop support (code generation,
-     training, monitoring, report creation) directly inside WeightsLab.
-
-   - **Multimodal data support**, unified handling of images, videos, metadata, and
-     structured signals.
-
-   - **Automatic resource monitoring**, GPU/CPU/RAM usage tracked and surfaced during
-     training and agent operations.
-
-   - **Dynamic HTML report generation**, multi‑section experiment reports with plots,
-     dataset analysis, training insights, and test results.
-
-
-   **Fixes & Improvements**
-
-   - **Agent stability improvements**, better token management, reliable process
-     detaching, consistent initialization, and workspace‑safe lifecycle.
-
-   - **Plotting upgrades**
-
-   - Correct zoom behavior across large step ranges
-
-   - Bright color palettes in light mode
-
-   - Outlier visualization improvements
-
-   - Right‑click actions: BBS, highlight, hide curve, step notes, load weights, color
-     changes
-
-   - **Signal pipeline fixes**, improved decimation, preservation of special points,
-     kernel stability, and classification logic.
-
-   - **DB performance improvements**, safer handling of large histories, better
-     compaction, and reduced memory pressure.
-
-   - **Tag painter fixes**, more reliable tagging, discarding, and annotation
-     workflows.
-
-   - **Workspace & session recovery**, restart window reloads ongoing sessions,
-     history, and conversation context.
-
-   - **UI polish**
-
-   - Search bar cleanup
-
-   - Agent input bar sync
-
-   - Regex‑based research plots
-
-   - Updated sandbox modes
-
-   - Improved multimodal previews
-
-   - **Cross‑platform testing**, validated on Windows, Ubuntu, Jupyter, and Google
-     Colab.
-
-
-   **Developer Experience**
-
-   - **Unified configuration**, examples now rely on clean cfg files instead of
-     hardcoded defaults.
-
-   - **Improved CLI**, better agent commands, clearer ``/clear`` and ``/compact``,
-     stable loop behavior.
-
-   - **Changelog & documentation updates**, new “What’s New”, migration notes (W&B /
-     v51 / 3LC), updated examples, and expanded UI documentation.
-
-
-   **Experimental & Advanced**
-
-   - **Video generation workflows**, multi‑input styles, real‑world models, and
-     dataset‑driven video tasks.
-
-   - **Image generation workflows**, PyTorch‑based generation paths integrated with
-     agent prompts.
-
 
 ----
 
@@ -486,4 +466,4 @@ list lives.
 .. This page is generated. CI (.github/workflows/release.yml) refreshes it
 .. after every stable release; to refresh it by hand:
 ..     python docs/_scripts/update_whats_new.py
-.. Last generated: 2026-12-15
+.. Last generated: 2026-12-31
