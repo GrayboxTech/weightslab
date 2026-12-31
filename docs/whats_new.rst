@@ -30,47 +30,81 @@ list lives.
 
    v3.0.4
 
-   - `PR #359 <https://github.com/GrayboxTech/weightslab/pull/359>`__
+   Welcome to **WeightsLab v3.0.4**, a patch release on top of v3.0.3: OpenCode v2,
+   Ultralytics 8.4.234, folders holding several experiments, and scripts that wrap
+   only part of their training.
+   Upgrade with ``pip install -U weightslab``, or with uv: ``uv pip install -U
+   weightslab --torch-backend=auto``.
+   Main PR: `#357 <https://github.com/GrayboxTech/weightslab/pull/357>`__, with the
+   Weights Studio changes (#179) bundled in the package.
 
-     Found by the Studio's Ultralytics browser tests on ``main``, just before 3.0.4
-     went to PyPI. The release run was cancelled; nothing was published.
+   **✨ New**
 
-     **Problem**
+   - **OpenCode v2:** the agent works with OpenCode v1 and v2, and uses the
+     ``opencode`` you already have installed first. It still asks before leaving the
+     workspace.
 
-     Open the Studio before the script has its data, as ``wl.serve()`` does with
-     Ultralytics, and the grid could show every cell without its image. Reloading the
-     page did not reliably help. The server looks the live data loaders up every 5
-     seconds at most.
+   - **Ultralytics, load any run:** a run of another YOLO size, class count or family
+     can be loaded into a live training. Tested with Ultralytics 8.4.234.
 
-     *Full description in the pull request.*
+   - **Ultralytics in the Modeling tab:** the architecture graph and the layer
+     activations now work on a live YOLO.
 
-   - `PR #357 <https://github.com/GrayboxTech/weightslab/pull/357>`__
+   - **A folder of several experiments:** open the parent folder and merge, split,
+     rename or annotate the runs of any experiment in it, also across folders.
 
-     Studio twin: https://github.com/GrayboxTech/weights_studio/pull/179
+   - **Wrap only what you need:** a script can wrap just some of hyperparameters,
+     model and data. Its runs are recorded, listed, loaded and resumed like any other.
 
-     **Changes**
+   - **Metadata menu button:** each metadata row has a visible ``⋮`` button for its
+     menu (sort, clone, delete, histogram). Right-click still works.
 
-     - **1. OpenCode v2 next to v1** (#353, fixes #352)
-     - The server's version is detected, and the user's own ``opencode`` comes first;
-       the managed version is now 2.6.7.
-     - A small change to when the existing UI start ping is sent; see the commit
-       message. **2. Runs that wrap only some of hyperparameters, model, data** (#354)
-     - Every combination lists, loads, resumes, merges and splits.
 
-     *Full description in the pull request.*
+   **🛠 Fixes**
 
-   - `PR #351 <https://github.com/GrayboxTech/weightslab/pull/351>`__
+   - **YAML hyperparameters:** the file is loaded before ``watch_or_edit`` returns. It
+     was loaded a moment later, and could undo a value changed in between.
 
-     **Problem**
+   - **Grid no longer stays empty,** or without its images, when the Studio opens
+     before the script has its data, as with Ultralytics.
 
-     With the Projection board following the Data board (Overview), narrowing the Data
-     board did not narrow the cloud. A plot's **Highlight Step Batch** (64 samples)
-     left the projection unchanged, and the backend logged: ```` GetProjection: Error
-     in GetProjection: cannot do a non-empty take from an empty axes.
-     projection_service.py respond -> _sample_ids_at -> index.take(rows) IndexError:
-     cannot do a non-empty take from an empty axes. ````
+   - **Runs keep their identity:** a run loaded from another folder and trained on
+     keeps its name, note, start date and merges, and the Studio shows its own name.
 
-     *Full description in the pull request.*
+   - **Curves are no longer doubled** each time a folder of several experiments is
+     reopened, and the opened run comes with its own predictions.
+
+   - **Projection follows the Data board:** after a filter, a sort or "Highlight Step
+     Batch", the cloud shows the same samples as the grid. It could keep the previous
+     ones.
+
+   - **Runs table after a load:** the loaded run is the one marked "Current", so you
+     can go back to the previous one.
+
+   - **Loading during training:** a load waits for the training step in flight. It
+     could stop an Ultralytics training script.
+
+   - **Damaged checkpoints are refused** with the name of the file, instead of being
+     half loaded. One failed load no longer makes the next ones fail.
+
+   - **Predictions saved whole:** long predictions could be cut short in ``data.h5``.
+
+   - **YOLO26 trains:** its loss has no DFL part, which stopped the training.
+
+   - **Detection exports:** boxes are written in pixels of the image files.
+
+   - **Import after a uv update on Windows:** an empty folder left by the previous
+     version no longer stops ``import weightslab``.
+
+
+   **📌 Good to know**
+
+   - **Ultralytics folders made before v3.0.4:** resuming one starts a new run, once.
+     Earlier runs stay loadable, except those of another model size or family, whose
+     checkpoints do not hold the model's structure.
+
+   - **Predictions already cut short** by an earlier version cannot be recovered. New
+     ones are saved whole.
 
 .. card::
    :link: https://github.com/GrayboxTech/weightslab/releases/tag/v3.0.3
